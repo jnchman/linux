@@ -1613,7 +1613,7 @@ static void apple_sleep_test_t6031_profile(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, soc->cpu_count, 16U);
 	KUNIT_EXPECT_EQ(test, soc->cpu_clusters, 3U);
 	KUNIT_EXPECT_LE(test, soc->cpu_clusters, SLEEP_CPU_CLUSTERS_MAX);
-	KUNIT_EXPECT_EQ(test, soc->wake_words, 6U);
+	KUNIT_EXPECT_EQ(test, soc->wake_words, 9U);
 	KUNIT_EXPECT_LE(test, soc->wake_words, ARRAY_SIZE(s->wake_armed));
 
 	copy = kunit_kmalloc(test, sizeof(*copy), GFP_KERNEL);
@@ -2075,7 +2075,9 @@ static void apple_sleep_test_t6031_adt_reader(struct kunit *test)
 
 static void apple_sleep_test_t6031_wake_sources(struct kunit *test)
 {
-	static const u32 expected[] = { 0x6000a000, 0x02f04800, 0, 0x00021000, 0x000ff000, 0x1000 };
+	static const u32 expected[T6031_WAKE_WORDS] = {
+		0x6000a000, 0x02f04800, 0, 0x00021000, 0x000ff000, 0x1000,
+	};
 	struct apple_sleep_wake_name names[ARRAY_SIZE(j516c_wake)];
 	const struct apple_sleep_soc *soc = &t6031_sleep_soc;
 	u32 mask[T6031_WAKE_WORDS];
@@ -2085,7 +2087,7 @@ static void apple_sleep_test_t6031_wake_sources(struct kunit *test)
 						     ARRAY_SIZE(names), mask), 22);
 	KUNIT_ASSERT_EQ(test, ARRAY_SIZE(names), soc->nwake_names);
 	KUNIT_EXPECT_MEMEQ(test, mask, expected, sizeof(mask));
-	KUNIT_EXPECT_EQ(test, soc->wake_last_word, GENMASK(12, 0));
+	KUNIT_EXPECT_EQ(test, soc->wake_last_word, GENMASK(13, 0));
 	for (i = 0; i < soc->nwake_names; i++) {
 		KUNIT_EXPECT_EQ(test, names[i].id, soc->wake_names[i].id);
 		KUNIT_EXPECT_STREQ(test, names[i].name, soc->wake_names[i].name);
@@ -2105,8 +2107,8 @@ static void apple_sleep_test_t6031_wake_rejects(struct kunit *test)
 		{ sizeof(j516c_wake) - 1, 22, 172, "last", -EINVAL },
 		{ sizeof(j516c_wake), 21, 172, "last", -E2BIG },
 		{ sizeof(j516c_wake), 22, 53, "last", -EEXIST },
-		{ sizeof(j516c_wake), 22, 173, "last", -ERANGE },
-		{ sizeof(j516c_wake), 22, 192, "last", -ERANGE },
+		{ sizeof(j516c_wake), 22, 270, "last", -ERANGE },
+		{ sizeof(j516c_wake), 22, 288, "last", -ERANGE },
 		{ sizeof(j516c_wake), 22, U32_MAX, "last", -ERANGE },
 		{ sizeof(j516c_wake), 22, 172, "", -EINVAL },
 		{ sizeof(j516c_wake), 22, 172, NULL, -EINVAL },

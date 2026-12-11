@@ -3,7 +3,9 @@
  * Included by sleep.c: each matched SoC's data. A word a list names but the SoC's full list
  * lacks is skipped silently at the wake, and a duplicate splits its books.
  */
+#include <kunit/device.h>
 #include <kunit/test.h>
+#include <linux/range.h>
 
 /* Qualified, commit-gated and explicitly unavailable inventory-only profiles. */
 static const char *const apple_sleep_test_profiles[] = {
@@ -1280,12 +1282,14 @@ static void apple_sleep_test_t8152_topology(struct kunit *test)
 
 /* A small ADT, written node by node: each node's properties, then its children. */
 struct apple_sleep_test_adt {
-	u8 buf[1024];
+	struct kunit *test;
+	u8 buf[2048];
 	size_t len;
 };
 
 static void apple_sleep_test_adt_node(struct apple_sleep_test_adt *a, u32 nprops, u32 nchildren)
 {
+	KUNIT_ASSERT_LE(a->test, APPLE_ADT_HEADER_SIZE, sizeof(a->buf) - a->len);
 	put_unaligned_le32(nprops, a->buf + a->len);
 	put_unaligned_le32(nchildren, a->buf + a->len + 4);
 	a->len += APPLE_ADT_HEADER_SIZE;
@@ -1294,11 +1298,15 @@ static void apple_sleep_test_adt_node(struct apple_sleep_test_adt *a, u32 nprops
 static void apple_sleep_test_adt_prop(struct apple_sleep_test_adt *a, const char *name,
 				      const void *val, u32 len)
 {
+	size_t aligned = ALIGN((size_t)len, APPLE_ADT_ALIGN);
+
+	KUNIT_ASSERT_LE(a->test, aligned, sizeof(a->buf) - APPLE_ADT_PROP_HDR_SIZE);
+	KUNIT_ASSERT_LE(a->test, APPLE_ADT_PROP_HDR_SIZE + aligned, sizeof(a->buf) - a->len);
 	strscpy((char *)a->buf + a->len, name, APPLE_ADT_PROP_NAME_SIZE);
 	put_unaligned_le32(len, a->buf + a->len + APPLE_ADT_PROP_NAME_SIZE);
 	a->len += APPLE_ADT_PROP_HDR_SIZE;
 	memcpy(a->buf + a->len, val, len);
-	a->len += ALIGN(len, APPLE_ADT_ALIGN);
+	a->len += aligned;
 }
 
 static void apple_sleep_test_adt_u32(struct apple_sleep_test_adt *a, const char *name, u32 v)
@@ -1380,6 +1388,7 @@ static void apple_sleep_test_adt_ps(struct kunit *test)
 
 	a = kunit_kzalloc(test, sizeof(*a), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, a);
+	a->test = test;
 
 	apple_sleep_test_adt_build(a, ps_regs, sizeof(ps_regs));
 	KUNIT_ASSERT_EQ(test, sleep_adt_ps_words(a->buf, a->len, res, 2, none, count), 0);
@@ -1423,7 +1432,731 @@ static void apple_sleep_test_adt_profiles(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, t8122_sleep_soc.ps_aon_all.count, 0U);
 }
 
+/* Indices in the ADT /arm-io/pmgr reg property, in firmware bus addresses. */
+static const u8 t6031_adt_bank_index[] = { 0, 1, 2, 54 };
+#define T6031_ADT_BANKS		ARRAY_SIZE(t6031_adt_bank_index)
+#define T6031_ADT_REG_ENTRY	(2 * sizeof(u64))
+
+static int t6031_adt_banks(const void *reg, size_t len, struct range out[T6031_ADT_BANKS])
+{
+	struct range banks[T6031_ADT_BANKS];
+	unsigned int i, j;
+
+	if (!reg || !out || !len || len % T6031_ADT_REG_ENTRY)
+		return -EINVAL;
+	for (i = 0; i < T6031_ADT_BANKS; i++) {
+		size_t index = t6031_adt_bank_index[i];
+		const u8 *entry;
+		u64 size;
+
+		if (index >= len / T6031_ADT_REG_ENTRY)
+			return -ERANGE;
+		entry = reg + index * T6031_ADT_REG_ENTRY;
+		banks[i].start = get_unaligned_le64(entry);
+		size = get_unaligned_le64(entry + sizeof(u64));
+		if (!size || !IS_ALIGNED(size | banks[i].start, sizeof(u32)) ||
+		    check_add_overflow(banks[i].start, size - 1, &banks[i].end))
+			return -EINVAL;
+		for (j = 0; j < i; j++)
+			if (range_overlaps(&banks[i], &banks[j]))
+				return -EINVAL;
+	}
+	memcpy(out, banks, sizeof(banks));
+	return 0;
+}
+
+/* Each mask marks 32 words, eight bytes apart, starting at its offset. */
+static bool t6031_adt_ps_overlap(u32 a, u32 mask_a, u32 b, u32 mask_b)
+{
+	u32 delta;
+
+	if (a > b) {
+		swap(a, b);
+		swap(mask_a, mask_b);
+	}
+	delta = b - a;
+	if (delta % SLEEP_ADT_PS_STRIDE || delta / SLEEP_ADT_PS_STRIDE >= 32)
+		return false;
+	return (mask_a >> (delta / SLEEP_ADT_PS_STRIDE)) & mask_b;
+}
+
+/* Decode ps-regs against the inclusive windows returned by t6031_adt_banks(). */
+static int t6031_adt_ps_count(const void *ps, size_t len,
+			      const struct range banks[T6031_ADT_BANKS],
+			      u32 out[T6031_ADT_BANKS])
+{
+	u32 count[T6031_ADT_BANKS] = {};
+	size_t i, j;
+
+	if (!ps || !banks || !out || !len || len % SLEEP_ADT_PS_TRIPLE)
+		return -EINVAL;
+	for (i = 0; i < len; i += SLEEP_ADT_PS_TRIPLE) {
+		u32 index = get_unaligned_le32(ps + i);
+		u32 offset = get_unaligned_le32(ps + i + 4);
+		u32 mask = get_unaligned_le32(ps + i + 8);
+		u64 last_byte;
+		unsigned int bank;
+
+		for (bank = 0; bank < T6031_ADT_BANKS; bank++)
+			if (t6031_adt_bank_index[bank] == index)
+				break;
+		if (bank == T6031_ADT_BANKS)
+			return -ERANGE;
+		if (!IS_ALIGNED(offset, sizeof(u32)))
+			return -EINVAL;
+		if (banks[bank].end < banks[bank].start)
+			return -EINVAL;
+		if (!mask)
+			continue;
+
+		last_byte = (u64)offset + (u64)__fls(mask) * SLEEP_ADT_PS_STRIDE +
+			    sizeof(u32) - 1;
+		if (last_byte > banks[bank].end - banks[bank].start)
+			return -ERANGE;
+
+		/* Check earlier triples in this bank, including shifted masks. */
+		for (j = 0; j < i; j += SLEEP_ADT_PS_TRIPLE) {
+			if (get_unaligned_le32(ps + j) != index)
+				continue;
+			if (t6031_adt_ps_overlap(offset, mask, get_unaligned_le32(ps + j + 4),
+						 get_unaligned_le32(ps + j + 8)))
+				return -EEXIST;
+		}
+		count[bank] += hweight32(mask);
+	}
+	memcpy(out, count, sizeof(count));
+	return 0;
+}
+
+/* Little-endian ADT wire format, including the terminating NUL in name. */
+struct t6031_adt_wake_source {
+	__le32 id;
+	char name[32];
+} __packed;
+
+/*
+ * Return the number of sources and borrow each name from the property.
+ * Validate the whole property before publishing names or the ID bitmap.
+ */
+static int t6031_adt_wake_sources(const void *data, size_t len,
+				  struct apple_sleep_wake_name *names,
+				  size_t capacity, u32 out[T6031_WAKE_WORDS])
+{
+	const struct t6031_adt_wake_source *src = data;
+	u32 ids[T6031_WAKE_WORDS] = {};
+	size_t n = len / sizeof(*src);
+	unsigned int i;
+
+	if (!src || !names || !out || !len || len % sizeof(*src))
+		return -EINVAL;
+	if (n > capacity || n > T6031_WAKE_LAST_ID + 1)
+		return -E2BIG;
+	for (i = 0; i < n; i++) {
+		u32 id = get_unaligned_le32(&src[i].id);
+
+		if (id > T6031_WAKE_LAST_ID)
+			return -ERANGE;
+		if (!src[i].name[0] || !memchr(src[i].name, 0, sizeof(src[i].name)))
+			return -EINVAL;
+		if (ids[id / 32] & BIT(id % 32))
+			return -EEXIST;
+		ids[id / 32] |= BIT(id % 32);
+	}
+
+	for (i = 0; i < n; i++) {
+		names[i].id = get_unaligned_le32(&src[i].id);
+		names[i].name = src[i].name;
+	}
+	memcpy(out, ids, sizeof(ids));
+	return n;
+}
+
+static void apple_sleep_test_t6031_profile(struct kunit *test)
+{
+	const struct apple_sleep_soc *soc = &t6031_sleep_soc;
+	struct property compat = {
+		.name = "compatible",
+		.value = "apple,t6031-sleep",
+		.length = sizeof("apple,t6031-sleep"),
+	};
+	struct device_node node = { .properties = &compat };
+	const struct of_device_id *match;
+	struct apple_sleep_soc *copy;
+	struct apple_sleep *s;
+
+	match = of_match_node(apple_sleep_of_match, &node);
+	KUNIT_ASSERT_NOT_NULL(test, match);
+	KUNIT_ASSERT_PTR_EQ(test, match->data, soc);
+
+	s = kunit_kzalloc(test, sizeof(*s), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, s);
+	s->dev = kunit_device_register(test, "t6031-sleep");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, s->dev);
+	s->soc = soc;
+	KUNIT_ASSERT_NOT_NULL(test, soc->unavailable_reason);
+	KUNIT_EXPECT_EQ(test, apple_sleep_profile_check(s), -EOPNOTSUPP);
+	KUNIT_EXPECT_NULL(test, soc->ops);
+	KUNIT_EXPECT_NULL(test, soc->regions);
+	KUNIT_EXPECT_NULL(test, soc->smc_policy);
+	KUNIT_EXPECT_FALSE(test, soc->early_context);
+	KUNIT_EXPECT_FALSE(test, soc->ps_adt);
+	KUNIT_EXPECT_EQ(test, soc->ps_all.count, 0U);
+	KUNIT_EXPECT_EQ(test, soc->ps_aon_all.count, 0U);
+	KUNIT_EXPECT_EQ(test, soc->ngate_coprocs, 0U);
+	KUNIT_EXPECT_EQ(test, soc->ngate_off, 0U);
+	KUNIT_EXPECT_EQ(test, soc->nstray, 0U);
+	KUNIT_EXPECT_EQ(test, soc->nmcc, 0U);
+	KUNIT_EXPECT_EQ(test, soc->namcc, 8U);
+	KUNIT_EXPECT_LE(test, soc->namcc, ARRAY_SIZE(s->amcc));
+	KUNIT_EXPECT_EQ(test, soc->ndisp, 5U);
+	KUNIT_EXPECT_LE(test, soc->ndisp, ARRAY_SIZE(s->display));
+	KUNIT_EXPECT_EQ(test, soc->cpu_count, 16U);
+	KUNIT_EXPECT_EQ(test, soc->cpu_clusters, 3U);
+	KUNIT_EXPECT_LE(test, soc->cpu_clusters, SLEEP_CPU_CLUSTERS_MAX);
+	KUNIT_EXPECT_EQ(test, soc->wake_words, 6U);
+	KUNIT_EXPECT_LE(test, soc->wake_words, ARRAY_SIZE(s->wake_armed));
+
+	copy = kunit_kmalloc(test, sizeof(*copy), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, copy);
+	*copy = *soc;
+	copy->unavailable_reason = NULL;
+	KUNIT_EXPECT_EQ(test, apple_sleep_profile_validate(copy), -EINVAL);
+}
+
+static void apple_sleep_test_t6031_cpu_bits(struct kunit *test)
+{
+	static const u8 spaced[] = { 0, 6, 12 };
+	static const u64 mpidr[] = { 0, 0x10100, 0x10200 };
+	static const unsigned int cores[] = { 4, 6, 6 };
+	const u8 *maps[] = { t6031_sleep_soc.cpu_start_first_bit, spaced, NULL };
+	const u32 expected[] = { GENMASK(15, 0), GENMASK(17, 6) | GENMASK(3, 0), GENMASK(13, 0) };
+	struct apple_sleep_soc *soc;
+	struct apple_sleep *s;
+	unsigned int m, c, i;
+
+	s = kunit_kzalloc(test, sizeof(*s), GFP_KERNEL);
+	soc = kunit_kmalloc(test, sizeof(*soc), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, s);
+	KUNIT_ASSERT_NOT_NULL(test, soc);
+	*soc = t6031_sleep_soc;
+	s->soc = soc;
+	KUNIT_EXPECT_EQ(test, t6031_sleep_soc.cpu_start_stride, 0U);
+	soc->cpu_start_stride = 4;
+	for (m = 0; m < ARRAY_SIZE(maps); m++) {
+		u32 used = 0, duplicates = 0;
+
+		soc->cpu_start_first_bit = maps[m];
+		for (c = 0; c < ARRAY_SIZE(cores); c++) {
+			for (i = 0; i < cores[c]; i++) {
+				u64 cpu = mpidr[c] + i;
+				u32 bit = sleep_cpu_start_bit(s, cpu);
+
+				KUNIT_EXPECT_TRUE(test, soc->cpu_valid(cpu));
+				KUNIT_EXPECT_EQ(test, hweight32(bit), 1U);
+				duplicates |= used & bit;
+				used |= bit;
+			}
+			KUNIT_EXPECT_FALSE(test, soc->cpu_valid(mpidr[c] + cores[c]));
+		}
+		KUNIT_EXPECT_EQ(test, used, expected[m]);
+		KUNIT_EXPECT_EQ(test, duplicates, maps[m] ? 0U : (u32)GENMASK(9, 8));
+	}
+	KUNIT_EXPECT_FALSE(test, soc->cpu_valid(0x10300));
+	KUNIT_EXPECT_FALSE(test, soc->cpu_valid(0x100));
+	KUNIT_EXPECT_FALSE(test, soc->cpu_valid(0x200));
+	KUNIT_EXPECT_FALSE(test, soc->cpu_valid(0x10000));
+	KUNIT_EXPECT_FALSE(test, soc->cpu_valid(BIT_ULL(32)));
+	KUNIT_EXPECT_FALSE(test, soc->cpu_valid(BIT_ULL(32) | 0x10100));
+	KUNIT_EXPECT_FALSE(test, soc->cpu_valid(BIT_ULL(32) | 0x10200));
+	KUNIT_EXPECT_EQ(test, sleep_cpu_start_bit(s, 0x10104), sleep_cpu_start_bit(s, 0x10200));
+	KUNIT_EXPECT_EQ(test, sleep_cpu_start_bit(s, 0x10105), sleep_cpu_start_bit(s, 0x10201));
+
+	/* Without a table or stride, sleep_cpu_start_bit() yields no bit. */
+	soc->cpu_start_first_bit = NULL;
+	soc->cpu_start_stride = 0;
+	KUNIT_EXPECT_EQ(test, sleep_cpu_start_bit(s, 0), 0U);
+	KUNIT_EXPECT_EQ(test, sleep_cpu_start_bit(s, 0x10100), 0U);
+	KUNIT_EXPECT_EQ(test, sleep_cpu_start_bit(s, 0x10205), 0U);
+}
+
+static void apple_sleep_test_cpu_start_snapshot(struct kunit *test)
+{
+	struct apple_sleep *s = kunit_kzalloc(test, sizeof(*s), GFP_KERNEL);
+	struct apple_sleep_soc *soc = kunit_kmalloc(test, sizeof(*soc), GFP_KERNEL);
+	__le32 regs[CPU_START_SNAP_WORDS];
+	u32 out[CPU_START_SNAP_WORDS];
+	const struct of_device_id *id;
+	unsigned int i;
+
+	KUNIT_ASSERT_NOT_NULL(test, s);
+	KUNIT_ASSERT_NOT_NULL(test, soc);
+	for (i = 0; i < ARRAY_SIZE(regs); i++)
+		regs[i] = cpu_to_le32(100 + i);
+	s->cpu_start = (__force void __iomem *)regs;
+	for (id = apple_sleep_of_match; id->compatible[0]; id++) {
+		s->soc = id->data;
+		KUNIT_EXPECT_EQ_MSG(test, s->soc->cpu_start_trace_c2,
+				    s->soc == &t6031_sleep_soc, "%s", id->compatible);
+		if (s->soc->cpu_start_trace_c2)
+			KUNIT_EXPECT_GE_MSG(test, s->soc->cpu_clusters, 3U, "%s", id->compatible);
+		memset(out, 0xa5, sizeof(out));
+		sleep_cpu_start_words(s, out);
+		for (i = 0; i < 4; i++)
+			KUNIT_EXPECT_EQ_MSG(test, out[i], 100 + i, "%s[%u]", id->compatible, i);
+		KUNIT_EXPECT_EQ_MSG(test, out[4], s->soc == &t6031_sleep_soc ? 104U : 0U,
+				    "%s", id->compatible);
+	}
+
+	/* Declared cluster bounds cap C2 and C1; unspecified zero keeps legacy C0/C1. */
+	*soc = t6031_sleep_soc;
+	s->soc = soc;
+	soc->cpu_clusters = 2;
+	memset(out, 0xa5, sizeof(out));
+	sleep_cpu_start_words(s, out);
+	for (i = 0; i < 4; i++)
+		KUNIT_EXPECT_EQ(test, out[i], 100 + i);
+	KUNIT_EXPECT_EQ(test, out[4], 0U);
+
+	soc->cpu_clusters = 1;
+	memset(out, 0xa5, sizeof(out));
+	sleep_cpu_start_words(s, out);
+	for (i = 0; i < 3; i++)
+		KUNIT_EXPECT_EQ(test, out[i], 100 + i);
+	KUNIT_EXPECT_EQ(test, out[3], 0U);
+	KUNIT_EXPECT_EQ(test, out[4], 0U);
+
+	soc->cpu_clusters = 0;
+	soc->cpu_start_trace_c2 = false;
+	memset(out, 0xa5, sizeof(out));
+	sleep_cpu_start_words(s, out);
+	for (i = 0; i < 4; i++)
+		KUNIT_EXPECT_EQ(test, out[i], 100 + i);
+	KUNIT_EXPECT_EQ(test, out[4], 0U);
+
+	soc->cpu_start_trace_c2 = true;
+	memset(out, 0xa5, sizeof(out));
+	sleep_cpu_start_words(s, out);
+	for (i = 0; i < 4; i++)
+		KUNIT_EXPECT_EQ(test, out[i], 100 + i);
+	KUNIT_EXPECT_EQ(test, out[4], 0U);
+}
+
+static void apple_sleep_test_t6030_inventory(struct kunit *test)
+{
+	static const u64 mpidr[] = { 0x00000, 0x00005, 0x10100, 0x10105 };
+	static const u32 bit[] = { BIT(0), BIT(5), BIT(6), BIT(11) };
+	const struct apple_sleep_soc *soc = &t6030_sleep_soc;
+	struct apple_sleep *s = kunit_kzalloc(test, sizeof(*s), GFP_KERNEL);
+	unsigned int i;
+
+	KUNIT_ASSERT_NOT_NULL(test, s);
+	KUNIT_EXPECT_NULL(test, soc->unavailable_reason);
+	KUNIT_EXPECT_EQ(test, apple_sleep_profile_validate(soc), 0);
+	KUNIT_ASSERT_PTR_EQ(test, soc->ops, &t6030_sleep_ops);
+	KUNIT_EXPECT_PTR_EQ(test, soc->ops->map_regs, &t6030_sleep_map_regs);
+	KUNIT_EXPECT_PTR_EQ(test, soc->ops->commit_regs, &t6030_sleep_commit_regs);
+	KUNIT_EXPECT_PTR_EQ(test, soc->smc_policy, &t6030_smc_policy);
+	KUNIT_EXPECT_TRUE(test, soc->early_context);
+	KUNIT_EXPECT_NULL(test, soc->cpu_start_first_bit);
+	KUNIT_EXPECT_EQ(test, soc->cpu_clusters, 2U);
+	KUNIT_EXPECT_EQ(test, soc->cpu_cores_per_cluster, 6U);
+	KUNIT_EXPECT_EQ(test, soc->cpu_start_stride, 6U);
+	KUNIT_EXPECT_FALSE(test, soc->cpu_start_trace_c2);
+	KUNIT_EXPECT_TRUE(test, soc->cpu_start_every_cluster);
+	KUNIT_EXPECT_EQ(test, soc->ndisp, 3U);
+	KUNIT_EXPECT_PTR_EQ(test, soc->ps_all.offset, &t6030_ps_all[0]);
+	KUNIT_EXPECT_EQ(test, soc->ps_all.count, 144U);
+	KUNIT_EXPECT_PTR_EQ(test, soc->ps_aon_all.offset, &t6030_ps_aon_all[0]);
+	KUNIT_EXPECT_EQ(test, soc->ps_aon_all.count, 20U);
+	KUNIT_EXPECT_EQ(test, soc->nwake_names, 23U);
+	KUNIT_EXPECT_EQ(test, soc->wake_words, 7U);
+	KUNIT_EXPECT_EQ(test, soc->wake_mask, 0x08U);
+	KUNIT_EXPECT_EQ(test, soc->wake_status, 0x24U);
+
+	s->soc = soc;
+	for (i = 0; i < ARRAY_SIZE(mpidr); i++)
+		KUNIT_EXPECT_EQ(test, sleep_cpu_start_bit(s, mpidr[i]), bit[i]);
+}
+
+static void apple_sleep_test_t6031_wdt_isolation(struct kunit *test)
+{
+	struct apple_sleep_soc *copy = kunit_kmalloc(test, sizeof(*copy), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, copy);
+	KUNIT_EXPECT_FALSE(test, apple_sleep_soc_owns_wdt(NULL, false));
+
+	/* T6031 must not claim watchdog handoff, even for its matching WD2 timer. */
+	KUNIT_EXPECT_FALSE(test, t6031_sleep_soc.wdt_wd1);
+	KUNIT_EXPECT_FALSE(test, apple_sleep_soc_owns_wdt(&t6031_sleep_soc, false));
+	KUNIT_EXPECT_FALSE(test, apple_sleep_soc_owns_wdt(&t6031_sleep_soc, true));
+
+	/* Clearing the refusal reason without ops still fails eligibility. */
+	*copy = t6031_sleep_soc;
+	copy->unavailable_reason = NULL;
+	KUNIT_EXPECT_FALSE(test, apple_sleep_soc_owns_wdt(copy, false));
+
+	/* Valid ops with an unavailable reason must also be excluded. */
+	*copy = t6030_sleep_soc;
+	copy->unavailable_reason = t6031_sleep_soc.unavailable_reason;
+	KUNIT_EXPECT_FALSE(test, apple_sleep_soc_owns_wdt(copy, copy->wdt_wd1));
+
+	/* Qualified T6030 control matches only its configured timer. */
+	KUNIT_EXPECT_TRUE(test, apple_sleep_soc_owns_wdt(&t6030_sleep_soc,
+							 t6030_sleep_soc.wdt_wd1));
+	KUNIT_EXPECT_FALSE(test, apple_sleep_soc_owns_wdt(&t6030_sleep_soc,
+							  !t6030_sleep_soc.wdt_wd1));
+}
+
+/* J516c 26B123 /arm-io/pmgr reg, retaining only the four ps-regs banks. */
+static const __le64 j516c_reg[60][2] = {
+	[0] = { cpu_to_le64(0x92800000), cpu_to_le64(0x1e0000) },
+	[1] = { cpu_to_le64(0xa0280000), cpu_to_le64(0x68000) },
+	[2] = { cpu_to_le64(0x92280000), cpu_to_le64(0x54000) },
+	[54] = { cpu_to_le64(0x208e80000), cpu_to_le64(0x30000) },
+};
+
+/* The complete ps-regs property on the same firmware. */
+static const __le32 j516c_ps[][3] = {
+	{ cpu_to_le32(0), cpu_to_le32(0x0), cpu_to_le32(0x1fffcf) },
+	{ cpu_to_le32(0), cpu_to_le32(0x100), cpu_to_le32(0x55557fff) },
+	{ cpu_to_le32(0), cpu_to_le32(0x200), cpu_to_le32(0x55555555) },
+	{ cpu_to_le32(0), cpu_to_le32(0x300), cpu_to_le32(0x55555555) },
+	{ cpu_to_le32(0), cpu_to_le32(0x400), cpu_to_le32(0xfffffffd) },
+	{ cpu_to_le32(0), cpu_to_le32(0x500), cpu_to_le32(0x7f81783) },
+	{ cpu_to_le32(0), cpu_to_le32(0x600), cpu_to_le32(0x4080) },
+	{ cpu_to_le32(1), cpu_to_le32(0x0), cpu_to_le32(0xfffdf800) },
+	{ cpu_to_le32(1), cpu_to_le32(0x100), cpu_to_le32(0xf57) },
+	{ cpu_to_le32(1), cpu_to_le32(0x2000), cpu_to_le32(0x0) },
+	{ cpu_to_le32(1), cpu_to_le32(0x4000), cpu_to_le32(0x0) },
+	{ cpu_to_le32(1), cpu_to_le32(0x8000), cpu_to_le32(0x0) },
+	{ cpu_to_le32(2), cpu_to_le32(0x100), cpu_to_le32(0xaaaaaabf) },
+	{ cpu_to_le32(2), cpu_to_le32(0x200), cpu_to_le32(0xffffffff) },
+	{ cpu_to_le32(2), cpu_to_le32(0x300), cpu_to_le32(0x555557ff) },
+	{ cpu_to_le32(2), cpu_to_le32(0x400), cpu_to_le32(0xe0015555) },
+	{ cpu_to_le32(2), cpu_to_le32(0x500), cpu_to_le32(0x1b5559f) },
+	{ cpu_to_le32(2), cpu_to_le32(0xc00), cpu_to_le32(0x1) },
+	{ cpu_to_le32(2), cpu_to_le32(0x4000), cpu_to_le32(0x7c2) },
+	{ cpu_to_le32(2), cpu_to_le32(0x8000), cpu_to_le32(0x1f) },
+	{ cpu_to_le32(54), cpu_to_le32(0x0), cpu_to_le32(0x1) },
+	{ cpu_to_le32(54), cpu_to_le32(0x100), cpu_to_le32(0x5) },
+};
+
+/* ap-wake-sources as exported by firmware, including its fixed name fields. */
+static const struct t6031_adt_wake_source j516c_wake[] = {
+	{ cpu_to_le32(13), "AOP.GPIO.IRQ4" },
+	{ cpu_to_le32(15), "AOP.GPIO.IRQ6" },
+	{ cpu_to_le32(29), "AOP.OutboxNotEmpty" },
+	{ cpu_to_le32(30), "AOP.CPUWakeupAP" },
+	{ cpu_to_le32(43), "NUB.WakeupAP" },
+	{ cpu_to_le32(46), "NUB.GPIO.IRQ2" },
+	{ cpu_to_le32(52), "NUB.APWatchdog" },
+	{ cpu_to_le32(53), "NUB.APWakeupTime" },
+	{ cpu_to_le32(54), "NUB.SPMI0Sw0IRQ" },
+	{ cpu_to_le32(55), "NUB.SPMI0Sw1IRQ" },
+	{ cpu_to_le32(57), "NUB.SPMI0Sw3IRQ" },
+	{ cpu_to_le32(108), "SMC.CPUWakeupAP" },
+	{ cpu_to_le32(113), "SMC.OutboxNotEmpty" },
+	{ cpu_to_le32(140), "ATC0.PMGRCIOWakeup" },
+	{ cpu_to_le32(141), "ATC1.PMGRCIOWakeup" },
+	{ cpu_to_le32(142), "ATC2.PMGRCIOWakeup" },
+	{ cpu_to_le32(143), "ATC3.PMGRCIOWakeup" },
+	{ cpu_to_le32(144), "ATC0.PMGRUSBWakeup" },
+	{ cpu_to_le32(145), "ATC1.PMGRUSBWakeup" },
+	{ cpu_to_le32(146), "ATC2.PMGRUSBWakeup" },
+	{ cpu_to_le32(147), "ATC3.PMGRUSBWakeup" },
+	{ cpu_to_le32(172), "MTP.DOCK.CHANNELS.AP0.IRQ" },
+};
+
+static void apple_sleep_test_t6031_banks(struct kunit *test)
+{
+	static const struct range expected[] = {
+		{ 0x92800000, 0x929dffff }, { 0xa0280000, 0xa02e7fff },
+		{ 0x92280000, 0x922d3fff }, { 0x208e80000, 0x208eaffff },
+	};
+	static const struct {
+		u64 start;
+		u64 size;
+	} invalid[] = {
+		{ 0x208e80001, 0x30000 }, { 0x208e80000, 0 }, { 0x208e80000, 7 },
+		{ U64_MAX - 3, 8 }, { 0x929dfffc, 8 },
+	};
+	static const struct {
+		u64 start;
+		u64 size;
+		u64 end;
+	} valid_edges[] = {
+		{ 0x927d0000, 0x30000, 0x927fffff },
+		{ 0x929e0000, 0x30000, 0x92a0ffff },
+		{ U64_MAX - 3, 4, U64_MAX },
+	};
+	struct range out[T6031_ADT_BANKS];
+	__le64 (*reg)[2];
+	unsigned int i;
+
+	KUNIT_ASSERT_EQ(test, t6031_adt_banks(j516c_reg, sizeof(j516c_reg), out), 0);
+	KUNIT_ASSERT_EQ(test, ARRAY_SIZE(out), ARRAY_SIZE(expected));
+	KUNIT_EXPECT_MEMEQ(test, out, expected, sizeof(out));
+
+	memset(out, 0xa5, sizeof(out));
+	KUNIT_EXPECT_EQ(test, t6031_adt_banks(NULL, sizeof(j516c_reg), out), -EINVAL);
+	KUNIT_EXPECT_EQ(test, t6031_adt_banks(j516c_reg, sizeof(j516c_reg), NULL), -EINVAL);
+	KUNIT_EXPECT_EQ(test, t6031_adt_banks(j516c_reg, 0, out), -EINVAL);
+	KUNIT_EXPECT_EQ(test, t6031_adt_banks(j516c_reg, sizeof(j516c_reg) - 1, out), -EINVAL);
+	KUNIT_EXPECT_EQ(test, t6031_adt_banks(j516c_reg, 54 * sizeof(*j516c_reg), out), -ERANGE);
+	KUNIT_EXPECT_NULL(test, memchr_inv(out, 0xa5, sizeof(out)));
+
+	reg = kunit_kmalloc(test, sizeof(j516c_reg), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, reg);
+	memcpy(reg, j516c_reg, sizeof(j516c_reg));
+	for (i = 0; i < ARRAY_SIZE(invalid); i++) {
+		reg[54][0] = cpu_to_le64(invalid[i].start);
+		reg[54][1] = cpu_to_le64(invalid[i].size);
+		KUNIT_EXPECT_EQ(test, t6031_adt_banks(reg, sizeof(j516c_reg), out), -EINVAL);
+		KUNIT_EXPECT_NULL(test, memchr_inv(out, 0xa5, sizeof(out)));
+	}
+	for (i = 0; i < ARRAY_SIZE(valid_edges); i++) {
+		reg[54][0] = cpu_to_le64(valid_edges[i].start);
+		reg[54][1] = cpu_to_le64(valid_edges[i].size);
+		KUNIT_ASSERT_EQ(test, t6031_adt_banks(reg, sizeof(j516c_reg), out), 0);
+		KUNIT_EXPECT_EQ(test, out[3].start, valid_edges[i].start);
+		KUNIT_EXPECT_EQ(test, out[3].end, valid_edges[i].end);
+	}
+}
+
+static void apple_sleep_test_t6031_ps_inventory(struct kunit *test)
+{
+	static const u32 b123[] = { 122, 29, 112, 3 };
+	static const u32 g93[] = { 122, 40, 112, 3 };
+	struct range banks[T6031_ADT_BANKS];
+	__le32 ps[ARRAY_SIZE(j516c_ps)][3];
+	u32 counts[T6031_ADT_BANKS];
+
+	KUNIT_ASSERT_EQ(test, t6031_adt_banks(j516c_reg, sizeof(j516c_reg), banks), 0);
+	KUNIT_ASSERT_EQ(test, t6031_adt_ps_count(j516c_ps, sizeof(j516c_ps), banks, counts), 0);
+	KUNIT_EXPECT_MEMEQ(test, counts, b123, sizeof(counts));
+	/* On 23G93 bank 1 exported eleven additional MTP slots at +0x2000. */
+	memcpy(ps, j516c_ps, sizeof(ps));
+	ps[9][2] = cpu_to_le32(0x7ff);
+	KUNIT_ASSERT_EQ(test, t6031_adt_ps_count(ps, sizeof(ps), banks, counts), 0);
+	KUNIT_EXPECT_MEMEQ(test, counts, g93, sizeof(counts));
+}
+
+static void apple_sleep_test_t6031_ps_bounds(struct kunit *test)
+{
+	static const struct {
+		u32 bank;
+		u32 offset;
+		u32 mask;
+		int error;
+	} cases[] = {
+		{ 3, 0, 1, -ERANGE },
+		{ 54, 2, 1, -EINVAL },
+		{ 54, 2, 0, -EINVAL },
+		{ 54, 0x30000, 1, -ERANGE },
+		{ 54, 0x2ff08, BIT(31), -ERANGE },
+		{ 54, U32_MAX - 3, BIT(31), -ERANGE },
+		{ 54, 0, 1, -EEXIST },
+		{ 0, 0x108, BIT(1), -EEXIST },
+		{ 0, 0xf8, BIT(1), -EEXIST },
+		{ 54, 0x100, BIT(1) | BIT(2), -EEXIST },
+		{ 0, 0x5f8, BIT(0) | BIT(8), -EEXIST },
+		{ 54, 0x200, 0x5, 0 },		/* Displaced by 256 bytes (32 words). */
+		{ 0, 0x104, 1, 0 },		/* Distinct four-byte lattice. */
+		{ 54, 0x2fffc, 1, 0 },		/* Ends at the bank boundary. */
+		{ 54, 0x2ff04, BIT(31), 0 },	/* Bit 31 ends at the bank boundary. */
+		{ 1, 0x68000, 0, 0 },		/* Aligned zero-mask past window. */
+		{ 54, 0x30000, 0, 0 },		/* Aligned zero-mask at window end. */
+	};
+	static const u32 sentinel[] = { 11, 12, 13, 14 };
+	__le32 ps[ARRAY_SIZE(j516c_ps) + 1][3];
+	struct range banks[T6031_ADT_BANKS], bad_banks[T6031_ADT_BANKS];
+	u32 counts[T6031_ADT_BANKS];
+	__le32 *last = ps[ARRAY_SIZE(j516c_ps)];
+	unsigned int i;
+
+	KUNIT_ASSERT_EQ(test, t6031_adt_banks(j516c_reg, sizeof(j516c_reg), banks), 0);
+	memcpy(ps, j516c_ps, sizeof(j516c_ps));
+	memcpy(counts, sentinel, sizeof(counts));
+	KUNIT_EXPECT_EQ(test, t6031_adt_ps_count(NULL, sizeof(j516c_ps), banks, counts), -EINVAL);
+	KUNIT_EXPECT_EQ(test, t6031_adt_ps_count(ps, sizeof(j516c_ps), NULL, counts), -EINVAL);
+	KUNIT_EXPECT_EQ(test, t6031_adt_ps_count(ps, sizeof(j516c_ps), banks, NULL), -EINVAL);
+	KUNIT_EXPECT_EQ(test, t6031_adt_ps_count(ps, 0, banks, counts), -EINVAL);
+	KUNIT_EXPECT_EQ(test, t6031_adt_ps_count(ps, sizeof(j516c_ps) - 1, banks, counts), -EINVAL);
+	KUNIT_EXPECT_MEMEQ(test, counts, sentinel, sizeof(counts));
+
+	/* A reversed range must be rejected before end - start subtraction. */
+	memcpy(bad_banks, banks, sizeof(banks));
+	bad_banks[3].start = banks[3].end;
+	bad_banks[3].end = banks[3].start;
+	KUNIT_EXPECT_EQ(test, t6031_adt_ps_count(j516c_ps, sizeof(j516c_ps), bad_banks, counts),
+			-EINVAL);
+	KUNIT_EXPECT_MEMEQ(test, counts, sentinel, sizeof(counts));
+
+	for (i = 0; i < ARRAY_SIZE(cases); i++) {
+		last[0] = cpu_to_le32(cases[i].bank);
+		last[1] = cpu_to_le32(cases[i].offset);
+		last[2] = cpu_to_le32(cases[i].mask);
+		memcpy(counts, sentinel, sizeof(counts));
+		KUNIT_EXPECT_EQ(test, t6031_adt_ps_count(ps, sizeof(ps), banks, counts),
+				cases[i].error);
+		if (cases[i].error)
+			KUNIT_EXPECT_MEMEQ(test, counts, sentinel, sizeof(counts));
+	}
+}
+
+/*
+ * Cross-check the captured T6031 PMGR ADT against sleep_adt_ps_words() using
+ * the four Linux PMGR provider apertures while the ADT keeps full bank windows.
+ */
+static void apple_sleep_test_t6031_adt_reader(struct kunit *test)
+{
+	static const __le64 ranges[] = {
+		cpu_to_le64(0x0), cpu_to_le64(0x200000000), cpu_to_le64(0x400000000),
+	};
+	static const u32 fw272[T6031_ADT_BANKS] = { 122, 29, 112, 3 };
+	struct resource res[T6031_ADT_BANKS] = {
+		DEFINE_RES_MEM(0x292800000ULL, 0x4000),
+		DEFINE_RES_MEM(0x2a0280000ULL, 0x4000),
+		DEFINE_RES_MEM(0x292280000ULL, 0xc000),
+		DEFINE_RES_MEM(0x408e80000ULL, 0x4000),
+	};
+	struct apple_sleep_test_adt *a = kunit_kzalloc(test, sizeof(*a), GFP_KERNEL);
+	struct range banks[T6031_ADT_BANKS];
+	u32 offline[T6031_ADT_BANKS];
+	u32 *words[T6031_ADT_BANKS] = {};
+	u32 *none[T6031_ADT_BANKS] = {};
+	unsigned int count[T6031_ADT_BANKS];
+	unsigned int b, i;
+
+	KUNIT_ASSERT_NOT_NULL(test, a);
+	a->test = test;
+	KUNIT_ASSERT_EQ(test, t6031_adt_banks(j516c_reg, sizeof(j516c_reg), banks), 0);
+	KUNIT_ASSERT_EQ(test, t6031_adt_ps_count(j516c_ps, sizeof(j516c_ps), banks, offline), 0);
+
+	apple_sleep_test_adt_node(a, 3, 1);
+	apple_sleep_test_adt_name(a, "device-tree");
+	apple_sleep_test_adt_u32(a, "#address-cells", 2);
+	apple_sleep_test_adt_u32(a, "#size-cells", 2);
+	apple_sleep_test_adt_node(a, 4, 1);
+	apple_sleep_test_adt_name(a, "arm-io");
+	apple_sleep_test_adt_u32(a, "#address-cells", 2);
+	apple_sleep_test_adt_u32(a, "#size-cells", 2);
+	apple_sleep_test_adt_prop(a, "ranges", ranges, sizeof(ranges));
+	apple_sleep_test_adt_node(a, 4, 0);
+	apple_sleep_test_adt_prop(a, "compatible", "pmgr1,t6031", sizeof("pmgr1,t6031"));
+	apple_sleep_test_adt_name(a, "pmgr");
+	apple_sleep_test_adt_prop(a, "reg", j516c_reg, sizeof(j516c_reg));
+	apple_sleep_test_adt_prop(a, "ps-regs", j516c_ps, sizeof(j516c_ps));
+
+	/* Two resources cannot cover banks 2 and 54. */
+	KUNIT_EXPECT_EQ(test, sleep_adt_ps_words(a->buf, a->len, res, 2, none, count), -ERANGE);
+
+	KUNIT_ASSERT_EQ(test, sleep_adt_ps_words(a->buf, a->len, res, T6031_ADT_BANKS, none,
+						 count), 0);
+	for (b = 0; b < T6031_ADT_BANKS; b++) {
+		KUNIT_ASSERT_EQ(test, count[b], fw272[b]);
+		KUNIT_EXPECT_EQ(test, count[b], offline[b]);
+		words[b] = kunit_kcalloc(test, count[b], sizeof(u32), GFP_KERNEL);
+		KUNIT_ASSERT_NOT_NULL(test, words[b]);
+	}
+	KUNIT_ASSERT_EQ(test, sleep_adt_ps_words(a->buf, a->len, res, T6031_ADT_BANKS, words,
+						 count), 0);
+	for (b = 0; b < T6031_ADT_BANKS; b++) {
+		KUNIT_ASSERT_EQ(test, count[b], fw272[b]);
+		for (i = 0; i < count[b]; i++)
+			KUNIT_EXPECT_EQ(test, words[b][i] % SLEEP_ADT_PS_STRIDE, 0U);
+	}
+	KUNIT_EXPECT_EQ(test, words[0][0], 0x0U);
+	KUNIT_EXPECT_EQ(test, words[1][count[1] - 1], 0x158U);
+	KUNIT_EXPECT_EQ(test, words[3][0], 0x0U);
+	KUNIT_EXPECT_EQ(test, words[3][1], 0x100U);
+	KUNIT_EXPECT_EQ(test, words[3][2], 0x110U);
+}
+
+static void apple_sleep_test_t6031_wake_sources(struct kunit *test)
+{
+	static const u32 expected[] = { 0x6000a000, 0x02f04800, 0, 0x00021000, 0x000ff000, 0x1000 };
+	struct apple_sleep_wake_name names[ARRAY_SIZE(j516c_wake)];
+	const struct apple_sleep_soc *soc = &t6031_sleep_soc;
+	u32 mask[T6031_WAKE_WORDS];
+	unsigned int i;
+
+	KUNIT_ASSERT_EQ(test, t6031_adt_wake_sources(j516c_wake, sizeof(j516c_wake), names,
+						     ARRAY_SIZE(names), mask), 22);
+	KUNIT_ASSERT_EQ(test, ARRAY_SIZE(names), soc->nwake_names);
+	KUNIT_EXPECT_MEMEQ(test, mask, expected, sizeof(mask));
+	KUNIT_EXPECT_EQ(test, soc->wake_last_word, GENMASK(12, 0));
+	for (i = 0; i < soc->nwake_names; i++) {
+		KUNIT_EXPECT_EQ(test, names[i].id, soc->wake_names[i].id);
+		KUNIT_EXPECT_STREQ(test, names[i].name, soc->wake_names[i].name);
+	}
+}
+
+static void apple_sleep_test_t6031_wake_rejects(struct kunit *test)
+{
+	static const struct {
+		size_t len;
+		size_t capacity;
+		u32 last_id;
+		const char *last_name;
+		int error;
+	} cases[] = {
+		{ 0, 22, 172, "last", -EINVAL },
+		{ sizeof(j516c_wake) - 1, 22, 172, "last", -EINVAL },
+		{ sizeof(j516c_wake), 21, 172, "last", -E2BIG },
+		{ sizeof(j516c_wake), 22, 53, "last", -EEXIST },
+		{ sizeof(j516c_wake), 22, 173, "last", -ERANGE },
+		{ sizeof(j516c_wake), 22, 192, "last", -ERANGE },
+		{ sizeof(j516c_wake), 22, U32_MAX, "last", -ERANGE },
+		{ sizeof(j516c_wake), 22, 172, "", -EINVAL },
+		{ sizeof(j516c_wake), 22, 172, NULL, -EINVAL },
+	};
+	struct apple_sleep_wake_name names[ARRAY_SIZE(j516c_wake)];
+	struct t6031_adt_wake_source *src, *last;
+	u32 mask[T6031_WAKE_WORDS];
+	unsigned int i;
+
+	src = kunit_kmalloc(test, sizeof(j516c_wake), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, src);
+	memcpy(src, j516c_wake, sizeof(j516c_wake));
+	memset(names, 0x5a, sizeof(names));
+	memset(mask, 0xa5, sizeof(mask));
+	KUNIT_EXPECT_EQ(test, t6031_adt_wake_sources(NULL, sizeof(j516c_wake), names,
+						     ARRAY_SIZE(names), mask), -EINVAL);
+	KUNIT_EXPECT_EQ(test, t6031_adt_wake_sources(src, sizeof(j516c_wake), NULL,
+						     ARRAY_SIZE(names), mask), -EINVAL);
+	KUNIT_EXPECT_EQ(test, t6031_adt_wake_sources(src, sizeof(j516c_wake), names,
+						     ARRAY_SIZE(names), NULL), -EINVAL);
+	KUNIT_EXPECT_NULL(test, memchr_inv(names, 0x5a, sizeof(names)));
+	KUNIT_EXPECT_NULL(test, memchr_inv(mask, 0xa5, sizeof(mask)));
+
+	last = &src[ARRAY_SIZE(j516c_wake) - 1];
+	for (i = 0; i < ARRAY_SIZE(cases); i++) {
+		last->id = cpu_to_le32(cases[i].last_id);
+		if (cases[i].last_name)
+			strscpy(last->name, cases[i].last_name);
+		else
+			memset(last->name, 'X', sizeof(last->name));
+		KUNIT_EXPECT_EQ(test, t6031_adt_wake_sources(src, cases[i].len, names,
+							     cases[i].capacity, mask),
+				cases[i].error);
+		KUNIT_EXPECT_NULL(test, memchr_inv(names, 0x5a, sizeof(names)));
+		KUNIT_EXPECT_NULL(test, memchr_inv(mask, 0xa5, sizeof(mask)));
+	}
+}
+
 static struct kunit_case apple_sleep_test_cases[] = {
+	KUNIT_CASE(apple_sleep_test_t6031_profile),
+	KUNIT_CASE(apple_sleep_test_t6031_cpu_bits),
+	KUNIT_CASE(apple_sleep_test_cpu_start_snapshot),
+	KUNIT_CASE(apple_sleep_test_t6030_inventory),
+	KUNIT_CASE(apple_sleep_test_t6031_wdt_isolation),
+	KUNIT_CASE(apple_sleep_test_t6031_banks),
+	KUNIT_CASE(apple_sleep_test_t6031_ps_inventory),
+	KUNIT_CASE(apple_sleep_test_t6031_ps_bounds),
+	KUNIT_CASE(apple_sleep_test_t6031_adt_reader),
+	KUNIT_CASE(apple_sleep_test_t6031_wake_sources),
+	KUNIT_CASE(apple_sleep_test_t6031_wake_rejects),
 	KUNIT_CASE(apple_sleep_test_adt_ps),
 	KUNIT_CASE(apple_sleep_test_adt_profiles),
 	KUNIT_CASE(apple_sleep_test_layout),

@@ -96,11 +96,21 @@ pub(crate) fn fill(gpu: &Gpu, params: &mut uapi::drm_asahi_params_global) -> Res
             0
         }
         // G15 (M3) has the ray-tracing unit, and its 26B123 register lists carry the same
-        // intersection-table, SCS and stack words as G16G.
+        // intersection-table, SCS and stack words as G16G. Gate RENDER_RAY_QUERY on
+        // supports_render_scs and RENDER_MESH_OUTPUT on max_mesh_workgroups > 0 so T6031
+        // does not advertise render ray queries or mesh shaders until qualified.
         | if gpu.cfg.gpu_generation >= 15 {
+            u64::from(uapi::drm_asahi_feature_DRM_ASAHI_FEATURE_BOUNDED_AS_BUILD)
+        } else {
+            0
+        }
+        | if gpu.cfg.gpu_generation >= 15 && gpu.cfg.supports_render_scs {
             u64::from(uapi::drm_asahi_feature_DRM_ASAHI_FEATURE_RENDER_RAY_QUERY)
-                | u64::from(uapi::drm_asahi_feature_DRM_ASAHI_FEATURE_BOUNDED_AS_BUILD)
-                | crate::file::DRM_ASAHI_FEATURE_RENDER_MESH_OUTPUT
+        } else {
+            0
+        }
+        | if gpu.cfg.gpu_generation >= 15 && gpu.cfg.max_mesh_workgroups > 0 {
+            crate::file::DRM_ASAHI_FEATURE_RENDER_MESH_OUTPUT
         } else {
             0
         }

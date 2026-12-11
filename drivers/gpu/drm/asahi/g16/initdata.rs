@@ -251,18 +251,45 @@ pub(crate) fn build(
         }
     }
     let memory_controllers = adt.fabric.map_or(0, |fabric| fabric.memory_controllers);
-    for entry in layout.loaders {
-        // The banked window is one per memory controller, so a machine with fewer has no
-        // registers behind some of it.
-        if adt.fabric.is_some() && entry.banks() > 1 && entry.banks() != memory_controllers as usize
-        {
-            dev_err!(
-                dev,
-                "G16: {} memory controllers in the ADT, {} in the register map\n",
-                memory_controllers,
-                entry.banks()
-            );
-            return Err(ENOTSUPP);
+    if let Some(fabric) = adt.fabric {
+        for entry in layout.loaders {
+            // The banked window is one per memory controller: verify both the count and that
+            // every mapped bank lies inside the translated controller window from `/arm-io/mcc`.
+            if entry.banks() <= 1 {
+                continue;
+            }
+            if entry.banks() != fabric.memory_controllers as usize {
+                dev_err!(
+                    dev,
+                    "G16: {} memory controllers in the ADT, {} in the register map\n",
+                    fabric.memory_controllers,
+                    entry.banks()
+                );
+                return Err(ENOTSUPP);
+            }
+            for bank in 0..entry.banks() {
+                let (pa, size, _) = entry.span(bank).map_err(|()| EINVAL)?;
+                let pa_end = pa.checked_add(u64::from(size)).ok_or(EINVAL)?;
+                let win_base = (bank as u64)
+                    .checked_mul(crate::g16::adt::perf::CONTROLLER_WINDOW)
+                    .and_then(|off| fabric.controller_base.checked_add(off))
+                    .ok_or(EINVAL)?;
+                let win_end = win_base
+                    .checked_add(crate::g16::adt::perf::CONTROLLER_WINDOW)
+                    .ok_or(EINVAL)?;
+                if pa < win_base || pa_end > win_end {
+                    dev_err!(
+                        dev,
+                        "G16: MCC bank {} mapping {:#x}..{:#x} outside ADT window {:#x}..{:#x}\n",
+                        bank,
+                        pa,
+                        pa_end,
+                        win_base,
+                        win_end
+                    );
+                    return Err(ENOTSUPP);
+                }
+            }
         }
     }
     let mut input = wire::Input {

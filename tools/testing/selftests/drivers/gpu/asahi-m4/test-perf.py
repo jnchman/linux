@@ -64,7 +64,15 @@ sgx_tables['afr-perf-states'] = aux_states(6)
 # Three other windows, then the eight memory controllers (the T6031 `mcc` node's shape).
 mcc_reg = [(0x903c0000, 0x20000), (0x904d0000, 0x149c), (0x92818000, 0x4000)]
 mcc_reg += [(0x20000000 + 0x2000000 * i, 0x2000000) for i in range(8)]
-image_tables = node({'name': b'device-tree\0'}, [node({'name': b'arm-io\0'}, [
+image_tables = node({
+    'name': b'device-tree\0',
+    '#address-cells': struct.pack('<I', 2),
+}, [node({
+    'name': b'arm-io\0',
+    '#address-cells': struct.pack('<I', 2),
+    '#size-cells': struct.pack('<I', 2),
+    'ranges': struct.pack('<3Q', 0x0, 0x200000000, 0x100000000),
+}, [
     node({'name': b'sgx\0', **sgx_tables}),
     node({'name': b'mcc\0', 'reg': b''.join(struct.pack('<2Q', *w) for w in mcc_reg)}),
     node({'name': b'gfx-asc\0'}, [node({'name': b'iop-gfx-nub0\0',
@@ -412,12 +420,27 @@ fn g15s_power_config_uses_the_encoded_ceiling_and_machine_adt_limiter() {
 #[test] fn the_cs_and_afr_states_and_the_memory_controllers_parse() {
     let f=perf::parse_fabric(MEASURED_TABLES).unwrap();
     assert_eq!(f.memory_controllers,8);
+    assert_eq!(f.controller_base,0x220000000);
     for (aux,count) in f.aux.iter().zip([7,6]) {
         assert_eq!((aux.count,aux.sram_floor_mv),(count,815));
         assert_eq!((aux.frequency_mhz[0],aux.mv[0]),(24,605));
         assert_eq!((aux.frequency_mhz[count-1],aux.mv[count-1]),(24+200*(count as u32-1),605+40*(count as u32-1)));
         assert_eq!(aux.frequency_mhz[count],0);
     }
+    // Non-integral SRAM minimum in uV rounds up (never down) to mV.
+    let mut ceil_sram=MEASURED_TABLES.to_vec();
+    let sram_at=property_offset(&ceil_sram,b"cs-perf-states")+36+16+7*16;
+    put32(&mut ceil_sram,sram_at,815_500);
+    assert_eq!(perf::parse_fabric(&ceil_sram).unwrap().aux[0].sram_floor_mv,816);
+    // Overflowing or untranslated MCC window is rejected.
+    let mut ovf=MEASURED_TABLES.to_vec();
+    let reg_at=property_offset(&ovf,b"reg")+36+3*16;
+    ovf[reg_at..reg_at+8].copy_from_slice(&0xffff_ffff_fe00_0001u64.to_le_bytes());
+    assert!(perf::parse_fabric(&ovf).is_err());
+    let mut oob=MEASURED_TABLES.to_vec();
+    let reg_at=property_offset(&oob,b"reg")+36+3*16;
+    oob[reg_at..reg_at+8].copy_from_slice(&0x1_2000_0000u64.to_le_bytes());
+    assert!(perf::parse_fabric(&oob).is_err());
     // A tree without them, or with a table of another shape, is refused.
     assert_eq!(perf::parse_fabric(MEASURED),Err(perf::Error::Missing));
     for (name,at,value) in [(b"cs-perf-states".as_slice(),0,2),(b"afr-perf-states",8,5),(b"cs-perf-states",8,17),

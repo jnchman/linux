@@ -332,7 +332,7 @@ fn decode_aux(data: &[u8]) -> Result<AuxStates, Error> {
     };
     let mut states = AuxStates {
         count,
-        sram_floor_mv: (mv(16 + count * 16)? / 1000) as u32,
+        sram_floor_mv: mv(16 + count * 16)?.div_ceil(1000) as u32,
         ..AuxStates::default()
     };
     for i in 0..count {
@@ -353,14 +353,63 @@ pub(crate) struct Fabric {
     pub(crate) aux: [AuxStates; 2],
     /// Memory controllers of the machine.
     pub(crate) memory_controllers: u32,
+    /// Translated physical base address of controller 0; each controller occupies
+    /// [`CONTROLLER_WINDOW`] bytes contiguously from this base.
+    pub(crate) controller_base: u64,
 }
 
 /// Bytes of one memory controller's window, and its place in `/arm-io/mcc`'s `reg`, which lists
 /// the controllers last.
-const CONTROLLER_WINDOW: u64 = 0x200_0000;
+pub(crate) const CONTROLLER_WINDOW: u64 = 0x200_0000;
 
-/// Reads the sgx node's `cs-perf-states` and `afr-perf-states` and counts the memory controller
-/// windows of `/arm-io/mcc`, for a tree [`parse`] accepts. The caller's obligations are the same.
+fn cells_at(data: &[u8], at: usize, cells: u32) -> Result<u64, Error> {
+    match cells {
+        1 => Ok(u64::from(u32_at(data, at)?)),
+        2 => u64_at(data, at),
+        _ => Err(Error::Shape),
+    }
+}
+
+fn translate_armio(
+    ranges: &[u8],
+    child_cells: u32,
+    parent_cells: u32,
+    size_cells: u32,
+    addr: u64,
+    size: u64,
+) -> Result<u64, Error> {
+    if !(1..=2).contains(&child_cells)
+        || !(1..=2).contains(&parent_cells)
+        || !(1..=2).contains(&size_cells)
+    {
+        return Err(Error::Shape);
+    }
+    let child_bytes = (child_cells * 4) as usize;
+    let parent_bytes = (parent_cells * 4) as usize;
+    let size_bytes = (size_cells * 4) as usize;
+    let stride = child_bytes + parent_bytes + size_bytes;
+    if ranges.is_empty() || ranges.len() % stride != 0 {
+        return Err(Error::Shape);
+    }
+    for at in (0..ranges.len()).step_by(stride) {
+        let child_base = cells_at(ranges, at, child_cells)?;
+        let parent_base = cells_at(ranges, at + child_bytes, parent_cells)?;
+        let range_size = cells_at(ranges, at + child_bytes + parent_bytes, size_cells)?;
+        let Some(offset) = addr.checked_sub(child_base) else {
+            continue;
+        };
+        if offset < range_size && size <= range_size - offset {
+            let pa = parent_base.checked_add(offset).ok_or(Error::Range)?;
+            pa.checked_add(size).ok_or(Error::Range)?;
+            return Ok(pa);
+        }
+    }
+    Err(Error::Range)
+}
+
+/// Reads the sgx node's `cs-perf-states` and `afr-perf-states` and translates the contiguous
+/// memory controller windows of `/arm-io/mcc` through `/arm-io` `ranges`, for a tree [`parse`]
+/// accepts. The caller's obligations are the same.
 pub(crate) fn parse_fabric(data: &[u8]) -> Result<Fabric, Error> {
     let tree = Tree { data };
     let armio = tree.child(0, b"arm-io")?;
@@ -369,12 +418,21 @@ pub(crate) fn parse_fabric(data: &[u8]) -> Result<Fabric, Error> {
         decode_aux(tree.property(sgx, b"cs-perf-states")?)?,
         decode_aux(tree.property(sgx, b"afr-perf-states")?)?,
     ];
+    let root_addr_cells = tree.cell(0, b"#address-cells")?;
+    let armio_addr_cells = tree.cell(armio, b"#address-cells")?;
+    let armio_size_cells = tree.cell(armio, b"#size-cells")?;
+    if armio_addr_cells != 2 || armio_size_cells != 2 {
+        return Err(Error::Shape);
+    }
+    let ranges = tree.property(armio, b"ranges")?;
     let mcc = tree.property(tree.child(armio, b"mcc")?, b"reg")?;
     if mcc.len() % 16 != 0 {
         return Err(Error::Shape);
     }
     let mut memory_controllers = 0;
-    let mut next = None;
+    let mut controller_base = None;
+    let mut next_bus = None;
+    let mut next_pa = None;
     for at in (0..mcc.len()).step_by(16) {
         let (base, size) = (u64_at(mcc, at)?, u64_at(mcc, at + 8)?);
         if size != CONTROLLER_WINDOW {
@@ -383,10 +441,27 @@ pub(crate) fn parse_fabric(data: &[u8]) -> Result<Fabric, Error> {
             }
             continue;
         }
-        if next.is_some_and(|next| next != base) {
+        let end_bus = base.checked_add(size).ok_or(Error::Range)?;
+        if next_bus.is_some_and(|expected| expected != base) {
             return Err(Error::Shape);
         }
-        next = base.checked_add(size);
+        let pa = translate_armio(
+            ranges,
+            armio_addr_cells,
+            root_addr_cells,
+            armio_size_cells,
+            base,
+            size,
+        )?;
+        let end_pa = pa.checked_add(size).ok_or(Error::Range)?;
+        if next_pa.is_some_and(|expected| expected != pa) {
+            return Err(Error::Shape);
+        }
+        if controller_base.is_none() {
+            controller_base = Some(pa);
+        }
+        next_bus = Some(end_bus);
+        next_pa = Some(end_pa);
         memory_controllers += 1;
     }
     if !(1..=u64::BITS).contains(&memory_controllers) {
@@ -395,5 +470,6 @@ pub(crate) fn parse_fabric(data: &[u8]) -> Result<Fabric, Error> {
     Ok(Fabric {
         aux,
         memory_controllers,
+        controller_base: controller_base.ok_or(Error::Shape)?,
     })
 }

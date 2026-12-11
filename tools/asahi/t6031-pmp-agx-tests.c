@@ -47,6 +47,11 @@ struct host_list {
 
 #include "t6031-pmp-production-types.h"
 
+struct apple_pmp_report_start {
+	u64 seed;
+	bool ready;
+};
+
 struct apple_pmp_report {
 	struct device *dev;
 	struct ane ane;
@@ -56,6 +61,7 @@ struct apple_pmp_report {
 	struct apple_pmp_report *list;
 	u64 shadow, known;
 	bool defer, crashed;
+	struct apple_pmp_report_start *start;
 	struct device_node *native_pmp;
 };
 

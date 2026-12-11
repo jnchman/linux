@@ -1619,15 +1619,22 @@ static void apple_sleep_test_t6031_profile(struct kunit *test)
 	copy = kunit_kmalloc(test, sizeof(*copy), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, copy);
 	*copy = *soc;
+	copy->ops = t6030_sleep_soc.ops;
+	KUNIT_EXPECT_EQ(test, apple_sleep_profile_validate(copy), -EOPNOTSUPP);
+
+	*copy = *soc;
 	copy->unavailable_reason = NULL;
 	KUNIT_EXPECT_EQ(test, apple_sleep_profile_validate(copy), -EINVAL);
 }
 
+static u64 j516c_pmgr_pa(unsigned int bank);
+
 static void apple_sleep_test_t6031_cpu_bits(struct kunit *test)
 {
+	/* PMGR clusters records: low half is the width, high half the first bit. */
+	static const u32 clusters[] = { 4, 0x00040006, 0x000a0006 };
 	static const u8 spaced[] = { 0, 6, 12 };
 	static const u64 mpidr[] = { 0, 0x10100, 0x10200 };
-	static const unsigned int cores[] = { 4, 6, 6 };
 	const u8 *maps[] = { t6031_sleep_soc.cpu_start_first_bit, spaced, NULL };
 	const u32 expected[] = { GENMASK(15, 0), GENMASK(17, 6) | GENMASK(3, 0), GENMASK(13, 0) };
 	struct apple_sleep_soc *soc;
@@ -1640,23 +1647,34 @@ static void apple_sleep_test_t6031_cpu_bits(struct kunit *test)
 	KUNIT_ASSERT_NOT_NULL(test, soc);
 	*soc = t6031_sleep_soc;
 	s->soc = soc;
+	KUNIT_ASSERT_EQ(test, soc->cpu_clusters, ARRAY_SIZE(clusters));
+	KUNIT_ASSERT_NOT_NULL(test, t6031_sleep_soc.cpu_start_first_bit);
+	KUNIT_EXPECT_EQ(test, T6031_CPU_START_PA, j516c_pmgr_pa(0) + 0x88000);
+	KUNIT_EXPECT_EQ(test, T6031_CPU_START_SIZE, (u32)(CPU_START_SNAP_WORDS * sizeof(u32)));
 	KUNIT_EXPECT_EQ(test, t6031_sleep_soc.cpu_start_stride, 0U);
 	soc->cpu_start_stride = 4;
 	for (m = 0; m < ARRAY_SIZE(maps); m++) {
 		u32 used = 0, duplicates = 0;
 
 		soc->cpu_start_first_bit = maps[m];
-		for (c = 0; c < ARRAY_SIZE(cores); c++) {
-			for (i = 0; i < cores[c]; i++) {
+		for (c = 0; c < ARRAY_SIZE(clusters); c++) {
+			u32 width = clusters[c] & U16_MAX;
+			u32 first = clusters[c] >> 16;
+
+			if (!m)
+				KUNIT_EXPECT_EQ(test, soc->cpu_start_first_bit[c], first);
+			for (i = 0; i < width; i++) {
 				u64 cpu = mpidr[c] + i;
 				u32 bit = sleep_cpu_start_bit(s, cpu);
 
 				KUNIT_EXPECT_TRUE(test, soc->cpu_valid(cpu));
 				KUNIT_EXPECT_EQ(test, hweight32(bit), 1U);
+				if (!m)
+					KUNIT_EXPECT_EQ(test, bit, BIT(first + i));
 				duplicates |= used & bit;
 				used |= bit;
 			}
-			KUNIT_EXPECT_FALSE(test, soc->cpu_valid(mpidr[c] + cores[c]));
+			KUNIT_EXPECT_FALSE(test, soc->cpu_valid(mpidr[c] + width));
 		}
 		KUNIT_EXPECT_EQ(test, used, expected[m]);
 		KUNIT_EXPECT_EQ(test, duplicates, maps[m] ? 0U : (u32)GENMASK(9, 8));
@@ -1807,13 +1825,27 @@ static void apple_sleep_test_t6031_wdt_isolation(struct kunit *test)
 							  !t6030_sleep_soc.wdt_wd1));
 }
 
-/* J516c 26B123 /arm-io/pmgr reg, retaining only the four ps-regs banks. */
+/* J516c 26B123 /arm-io/pmgr reg, retaining the banks and register windows under test. */
 static const __le64 j516c_reg[60][2] = {
 	[0] = { cpu_to_le64(0x92800000), cpu_to_le64(0x1e0000) },
 	[1] = { cpu_to_le64(0xa0280000), cpu_to_le64(0x68000) },
 	[2] = { cpu_to_le64(0x92280000), cpu_to_le64(0x54000) },
+	[3] = { cpu_to_le64(0x90000000), cpu_to_le64(0x80000) },
+	[5] = { cpu_to_le64(0xa0004000), cpu_to_le64(0x54) },
+	[38] = { cpu_to_le64(0x92828000), cpu_to_le64(0x4000) },
+	[43] = { cpu_to_le64(0x928e0000), cpu_to_le64(0x4000) },
+	[44] = { cpu_to_le64(0x92818000), cpu_to_le64(0x4000) },
+	[48] = { cpu_to_le64(0x90200000), cpu_to_le64(0x8000) },
 	[54] = { cpu_to_le64(0x208e80000), cpu_to_le64(0x30000) },
+	[55] = { cpu_to_le64(0xa05c0000), cpu_to_le64(0x14000) },
+	[57] = { cpu_to_le64(0x9020c000), cpu_to_le64(0x4000) },
 };
+
+/* The J516c /arm-io ranges property translates bus address zero to 0x200000000. */
+static u64 j516c_pmgr_pa(unsigned int bank)
+{
+	return 0x200000000ULL + le64_to_cpu(j516c_reg[bank][0]);
+}
 
 /* The complete ps-regs property on the same firmware. */
 static const __le32 j516c_ps[][3] = {
@@ -2147,7 +2179,312 @@ static void apple_sleep_test_t6031_wake_rejects(struct kunit *test)
 	}
 }
 
+static void apple_sleep_test_t6031_wake_masks(struct kunit *test)
+{
+	static const u32 sentinel = 0xa5a55a5aU;
+	const struct apple_sleep_soc *soc = &t6031_sleep_soc;
+	struct apple_sleep *s = kunit_kzalloc(test, sizeof(*s), GFP_KERNEL);
+	u32 bytes = soc->wake_words * sizeof(u32);
+	u32 enabled[9] = {}, mask[WAKE_WORDS + 1];
+	unsigned int i, w;
+
+	KUNIT_ASSERT_NOT_NULL(test, s);
+	s->soc = soc;
+	KUNIT_EXPECT_EQ(test, soc->wake_words, 9U);
+	KUNIT_EXPECT_EQ(test, soc->wake_mask, 0x0cU);
+	KUNIT_EXPECT_EQ(test, soc->wake_status, 0x30U);
+	KUNIT_EXPECT_EQ(test, soc->wake_mask + bytes, soc->wake_status);
+	KUNIT_EXPECT_EQ(test, soc->wake_status + bytes, le64_to_cpu(j516c_reg[5][1]));
+	KUNIT_EXPECT_EQ(test, soc->wake_last_word, 0x3fffU);
+	KUNIT_EXPECT_EQ(test, T6031_WAKE_LAST_ID, 269);
+	KUNIT_EXPECT_EQ(test, 32 * (soc->wake_words - 1) + hweight32(soc->wake_last_word), 270U);
+	KUNIT_ASSERT_EQ(test, soc->wake_words, ARRAY_SIZE(enabled));
+	KUNIT_ASSERT_LE(test, soc->wake_words, WAKE_WORDS);
+	KUNIT_ASSERT_EQ(test, ARRAY_SIZE(j516c_wake), 22U);
+	KUNIT_ASSERT_LT(test, ARRAY_SIZE(j516c_wake), ARRAY_SIZE(s->wake_enable));
+
+	/* Empty wake list masks all 270 valid sources without touching the sentinel. */
+	mask[soc->wake_words] = sentinel;
+	sleep_wake_masks(s, mask);
+	for (w = 0; w < ARRAY_SIZE(enabled); w++)
+		KUNIT_EXPECT_EQ_MSG(test, mask[w], w == 8 ? 0x3fffU : U32_MAX,
+				    "empty word %u", w);
+	KUNIT_EXPECT_EQ(test, mask[soc->wake_words], sentinel);
+
+	/* Exercise each ADT source as it is enabled and check every untouched bit. */
+	for (i = 0; i < ARRAY_SIZE(j516c_wake); i++) {
+		u32 id = le32_to_cpu(j516c_wake[i].id);
+
+		KUNIT_ASSERT_LT(test, id, 270U);
+		s->wake_enable[s->wake_enable_count++] = id;
+		enabled[id / 32] |= BIT(id % 32);
+		sleep_wake_masks(s, mask);
+		for (w = 0; w < ARRAY_SIZE(enabled); w++) {
+			u32 valid = w == 8 ? 0x3fff : U32_MAX;
+
+			KUNIT_EXPECT_EQ_MSG(test, mask[w], valid & ~enabled[w],
+					    "source %u word %u", id, w);
+		}
+	}
+
+	/* The highest implemented source has no board name. */
+	s->wake_enable[s->wake_enable_count++] = 269;
+	sleep_wake_masks(s, mask);
+	KUNIT_EXPECT_EQ(test, mask[8], 0x1fffU);
+
+	/* Out-of-domain IDs 270 and 288 leave all nine words and the sentinel intact. */
+	mask[soc->wake_words] = sentinel;
+	s->wake_enable[0] = 270;
+	s->wake_enable[1] = 288;
+	s->wake_enable_count = 2;
+	sleep_wake_masks(s, mask);
+	for (w = 0; w < ARRAY_SIZE(enabled); w++)
+		KUNIT_EXPECT_EQ_MSG(test, mask[w], w == 8 ? 0x3fffU : U32_MAX,
+				    "invalid ids word %u", w);
+	KUNIT_EXPECT_EQ(test, mask[soc->wake_words], sentinel);
+}
+
+static void apple_sleep_test_t6031_apertures(struct kunit *test)
+{
+	static const u32 pages[] = { SZ_4K, SZ_16K, SZ_64K };
+	static const struct range owner[] = {
+		{ 0x2a02d4000ULL, 0x2a02d7fffULL },	/* wdt */
+		{ 0x2a1014000ULL, 0x2a10140ffULL },	/* nub_spmi */
+		{ 0x292280000ULL, 0x29228bfffULL },	/* pmgr */
+		{ 0x292800000ULL, 0x292803fffULL },	/* pmgr1 */
+		{ 0x292818000ULL, 0x29281bfffULL },	/* pmgr_cio, mcc */
+		{ 0x2a0280000ULL, 0x2a0283fffULL },	/* pmgr_mini */
+		{ 0x408e80000ULL, 0x408e83fffULL },	/* pmgr_gfx */
+		{ 0x2903d0000ULL, 0x2903d3fffULL },	/* pmgr_dcp */
+		{ 0x29003c000ULL, 0x29004ffffULL },	/* nco */
+		{ 0x2903c0000ULL, 0x2903dffffULL },	/* mcc */
+		{ 0x2904d0000ULL, 0x2904d149bULL },	/* mcc */
+		{ 0x220000000ULL, 0x22fffffffULL },	/* mcc: amcc0-7 */
+		{ 0x290000000ULL, 0x29007ffffULL },	/* error-handler[1], event-log[15] */
+		{ 0x292800000ULL, 0x2929dffffULL },	/* error-handler[2] */
+		{ 0x2928e0000ULL, 0x2928e3fffULL },	/* event-log[3] */
+		{ 0x292880000ULL, 0x29289bfffULL },	/* event-log[5] */
+		{ 0x29020c000ULL, 0x29020ffffULL },	/* event-log[24] */
+		{ 0x2a0000000ULL, 0x2a001ffffULL },	/* error-handler[20] */
+	};
+	const struct range window[] = {
+		{ T6031_COMMIT_PA, T6031_COMMIT_PA + sizeof(u32) - 1 },
+		{ T6031_DPE_PA, T6031_DPE_PA + T6031_DPE_SIZE - 1 },
+	};
+	const struct range legacy_wake = {
+		j516c_pmgr_pa(5), j516c_pmgr_pa(5) + le64_to_cpu(j516c_reg[5][1]) - 1,
+	};
+	const struct resource commit_res = DEFINE_RES_MEM(T6031_COMMIT_PA, sizeof(u32));
+	const struct resource wdt_res = DEFINE_RES_MEM(0x2a02d4000ULL, 0x4000);
+	u64 wdt_end = wdt_res.end;
+	unsigned int i, j;
+
+	KUNIT_EXPECT_EQ(test, T6031_COMMIT_PA, j516c_pmgr_pa(55) + 0x4000);
+	KUNIT_EXPECT_EQ(test, T6031_COMMIT_VALUE, 1U);
+	KUNIT_EXPECT_LE(test, T6031_COMMIT_PA + sizeof(u32),
+			j516c_pmgr_pa(55) + le64_to_cpu(j516c_reg[55][1]));
+	KUNIT_EXPECT_EQ(test, T6031_DPE_PA, j516c_pmgr_pa(48));
+	KUNIT_EXPECT_EQ(test, T6031_DPE_SIZE, le64_to_cpu(j516c_reg[48][1]));
+	KUNIT_EXPECT_FALSE(test, apple_sleep_wdt_same_block(&commit_res, &wdt_res));
+	for (i = 0; i < ARRAY_SIZE(pages); i++) {
+		KUNIT_EXPECT_LT(test, wdt_end / pages[i], T6031_COMMIT_PA / pages[i]);
+		KUNIT_EXPECT_EQ(test, T6031_COMMIT_PA / pages[i],
+				(T6031_COMMIT_PA + sizeof(u32) - 1) / pages[i]);
+	}
+
+	/* Both named binding windows stay pairwise disjoint and clear of board owners. */
+	for (i = 0; i < ARRAY_SIZE(window); i++) {
+		KUNIT_EXPECT_LE(test, window[i].start, window[i].end);
+		for (j = 0; j < ARRAY_SIZE(owner); j++)
+			KUNIT_EXPECT_FALSE_MSG(test, range_overlaps(&window[i], &owner[j]),
+					       "window %u owner %u", i, j);
+		for (j = i + 1; j < ARRAY_SIZE(window); j++)
+			KUNIT_EXPECT_FALSE_MSG(test, range_overlaps(&window[i], &window[j]),
+					       "windows %u and %u", i, j);
+	}
+
+	/* Positive control: the legacy unnamed wake window intersects error-handler[20]. */
+	KUNIT_EXPECT_TRUE(test, range_overlaps(&legacy_wake, &owner[ARRAY_SIZE(owner) - 1]));
+}
+
+static void apple_sleep_test_t6031_cluster_gates(struct kunit *test)
+{
+	/* Six 28-byte ADT cluster row headers: byte 3 is logical 1..6, byte 0 physical 0..5. */
+	static const u32 cluster_rows[] = {
+		0x01000000, 0x02000001, 0x03010402,
+		0x04050203, 0x05000004, 0x06050305,
+	};
+	static const u32 cpm[] = { 0x100, 0x108, 0x110 };
+	static const u64 cpm_pa[] = { T6031_CPM_E_PA, T6031_CPM_P0_PA, T6031_CPM_P1_PA };
+	u32 visited = 0;
+	unsigned int i;
+
+	KUNIT_EXPECT_EQ(test, T6031_CLUSTER_CTL_PA, j516c_pmgr_pa(44));
+	KUNIT_EXPECT_EQ(test, T6031_CLUSTER_FIRST_ID, 1U);
+	KUNIT_EXPECT_EQ(test, T6031_CLUSTER_LAST_ID, 6U);
+	for (i = 0; i < ARRAY_SIZE(cluster_rows); i++) {
+		u32 logical = cluster_rows[i] >> 24;
+		u32 phys = cluster_rows[i] & 0xffU;
+
+		KUNIT_EXPECT_GE(test, logical, T6031_CLUSTER_FIRST_ID);
+		KUNIT_EXPECT_LE(test, logical, T6031_CLUSTER_LAST_ID);
+		KUNIT_EXPECT_EQ(test, T6031_CLUSTER_WORD(logical), phys * sizeof(u32));
+		visited |= BIT(phys);
+	}
+	KUNIT_EXPECT_EQ(test, visited, 0x3fU);
+	KUNIT_EXPECT_EQ(test, t6031_sleep_soc.ncluster_cpu, 3U);
+	KUNIT_EXPECT_EQ(test, t6031_sleep_soc.cluster_cpu[0], 0U);
+	KUNIT_EXPECT_EQ(test, t6031_sleep_soc.cluster_cpu[1], 4U);
+	KUNIT_EXPECT_EQ(test, t6031_sleep_soc.cluster_cpu[2], 8U);
+	KUNIT_EXPECT_EQ(test, T6031_CLUSTER_REQUEST, 0xfU);
+	KUNIT_EXPECT_EQ(test, T6031_CLUSTER_BUSY, 0x10U);
+	KUNIT_EXPECT_EQ(test, T6031_PWRGATE_PA, j516c_pmgr_pa(38));
+	KUNIT_EXPECT_EQ(test, t6031_sleep_soc.pwrgate_wake[0], 0U);
+	KUNIT_EXPECT_EQ(test, t6031_sleep_soc.pwrgate_wake[1], 0x40U);
+	for (i = 0; i < ARRAY_SIZE(cpm); i++)
+		KUNIT_EXPECT_EQ(test, T6031_PWRGATE_CPM(i), cpm[i]);
+	KUNIT_EXPECT_EQ(test, T6031_PWRGATE_ENABLE, 0x80000000U);
+	KUNIT_EXPECT_EQ(test, T6031_PS_SLEEP_DEPTH, 0x30000000U);
+	KUNIT_EXPECT_EQ(test, T6031_CLLT_PA, j516c_pmgr_pa(43));
+	KUNIT_EXPECT_EQ(test, T6031_CLLT_AGENT0, 0x40U);
+	KUNIT_EXPECT_EQ(test, T6031_CLLT_AGENT2, 0x50U);
+	KUNIT_EXPECT_EQ(test, T6031_CPM_SIZE, 0xb028U);
+	KUNIT_EXPECT_EQ(test, T6031_CPM_RESTORE_OFF, 0x40f8U);
+	for (i = 0; i < ARRAY_SIZE(cpm_pa); i++) {
+		KUNIT_EXPECT_EQ(test, cpm_pa[i], 0x210e40000ULL + (u64)i * 0x1000000ULL);
+		KUNIT_EXPECT_LE(test, T6031_CPM_RESTORE_OFF + sizeof(u64), T6031_CPM_SIZE);
+	}
+}
+
+static void apple_sleep_test_t6031_dpe(struct kunit *test)
+{
+	static const u16 dpe_words[] = T6031_DPE_WORDS;
+	static const u16 words[] = { 0x300, 0, 0x200 };
+	unsigned int i, w;
+
+	KUNIT_EXPECT_EQ(test, T6031_DPE_PA, j516c_pmgr_pa(48));
+	KUNIT_EXPECT_EQ(test, T6031_DPE_SIZE, le64_to_cpu(j516c_reg[48][1]));
+	KUNIT_ASSERT_EQ(test, ARRAY_SIZE(dpe_words), ARRAY_SIZE(words));
+	KUNIT_EXPECT_MEMEQ(test, dpe_words, words, sizeof(words));
+	KUNIT_EXPECT_EQ(test, T6031_DPE_ENABLE, 1U);
+	KUNIT_ASSERT_EQ(test, T6031_DPE_BLOCKS, 14U);
+	for (i = 0; i < T6031_DPE_BLOCKS; i++) {
+		u32 offset = T6031_DPE_BLOCK(i);
+
+		KUNIT_EXPECT_EQ(test, offset, 0x2400U + 0x400 * i);
+		for (w = 0; w < ARRAY_SIZE(words); w++)
+			KUNIT_EXPECT_LE(test, offset + dpe_words[w] + sizeof(u32),
+					le64_to_cpu(j516c_reg[48][1]));
+	}
+	KUNIT_EXPECT_EQ(test, T6031_DPE_BLOCK(T6031_DPE_BLOCKS - 1), 0x5800U);
+}
+
+static void apple_sleep_test_t6031_clocks(struct kunit *test)
+{
+	static const u32 clk_mux[] = T6031_CLK_MUX_ORDER;
+	static const u64 mux[] = {
+		0x290038070, 0x290038078, 0x290038074, 0x290038068, 0x290038064,
+	};
+	unsigned int i;
+
+	KUNIT_EXPECT_EQ(test, T6031_CLKGEN_PA, j516c_pmgr_pa(3));
+	KUNIT_ASSERT_EQ(test, ARRAY_SIZE(clk_mux), ARRAY_SIZE(mux));
+	for (i = 0; i < ARRAY_SIZE(mux); i++)
+		KUNIT_EXPECT_EQ(test, T6031_CLKGEN_PA + clk_mux[i], mux[i]);
+	KUNIT_EXPECT_EQ(test, T6031_CLK_MUX_KEEP, 0x70ffffffU);
+	KUNIT_EXPECT_EQ(test, T6031_CLK_MUX_PARK, 0x80000000U);
+	KUNIT_EXPECT_EQ(test, T6031_CLK_MUX_BUSY, 0x40000000U);
+	KUNIT_EXPECT_EQ(test, (0x5f123456U & T6031_CLK_MUX_KEEP) | T6031_CLK_MUX_PARK,
+			0xd0123456U);
+	KUNIT_EXPECT_EQ(test, T6031_CLK_PERF_PA, j516c_pmgr_pa(57));
+	KUNIT_EXPECT_EQ(test, T6031_CLK_PERF_FAB, 0U);
+	KUNIT_EXPECT_EQ(test, T6031_CLK_PERF_DCS, 0x400U);
+	KUNIT_EXPECT_EQ(test, T6031_CLK_PERF_STATE_MASK, 0xfU);
+	KUNIT_EXPECT_EQ(test, T6031_CLK_PERF_BUSY, 0x80000000U);
+	KUNIT_EXPECT_EQ(test, T6031_CLK_PERF_FAB_STEP, 4U);
+	KUNIT_EXPECT_EQ(test, T6031_CLK_PERF_FAB_SLEEP, 3U);
+	KUNIT_EXPECT_EQ(test, T6031_CLK_PERF_DCS_STEP, 8U);
+	KUNIT_EXPECT_EQ(test, T6031_CLK_PERF_DCS_SLEEP, 6U);
+	KUNIT_EXPECT_EQ(test, T6031_CLK_PERF_DCS_WAKE, 10U);
+}
+
+static void apple_sleep_test_t6031_keep_alive(struct kunit *test)
+{
+	u32 last = (T6031_KEEP_ALIVE_COUNT - 1) * T6031_KEEP_ALIVE_STRIDE;
+	u32 span = T6031_KEEP_ALIVE_COUNT * T6031_KEEP_ALIVE_STRIDE;
+
+	KUNIT_EXPECT_EQ(test, T6031_KEEP_ALIVE_COUNT, 35U);
+	KUNIT_EXPECT_EQ(test, T6031_KEEP_ALIVE_STRIDE, 0x44U);
+	KUNIT_EXPECT_EQ(test, last, 0x908U);
+	KUNIT_EXPECT_EQ(test, last + sizeof(u32), 0x90cU);
+	KUNIT_EXPECT_EQ(test, span, 0x94cU);
+	KUNIT_EXPECT_EQ(test, T6031_KEEP_ALIVE_BANK0_PA, j516c_pmgr_pa(0) + 0x1dc000);
+	KUNIT_EXPECT_EQ(test, T6031_KEEP_ALIVE_BANK2_PA, j516c_pmgr_pa(2) + 0x50000);
+	KUNIT_EXPECT_LE(test, T6031_KEEP_ALIVE_BANK0_PA + span,
+			j516c_pmgr_pa(0) + le64_to_cpu(j516c_reg[0][1]));
+	KUNIT_EXPECT_LE(test, T6031_KEEP_ALIVE_BANK2_PA + span,
+			j516c_pmgr_pa(2) + le64_to_cpu(j516c_reg[2][1]));
+}
+
+static void apple_sleep_test_t6031_dcs_pg(struct kunit *test)
+{
+	static const u32 old[] = { 0, U32_MAX, 0xaaaaaaaa, 0x55555555 };
+	u64 prev = 0;
+	unsigned int k, ch, i, count = 0;
+
+	KUNIT_ASSERT_EQ(test, t6031_sleep_soc.namcc, 8U);
+	KUNIT_ASSERT_EQ(test, T6031_DCS_PER_AMCC, 4U);
+	KUNIT_EXPECT_EQ(test, T6031_AMCC(0) + T6031_DCS_PG(0), 0x220200020ULL);
+	/* mcc reg[3..10] describes eight successive 32 MiB windows. */
+	for (k = 0; k < t6031_sleep_soc.namcc; k++) {
+		u64 base = 0x220000000ULL + k * SZ_32M;
+
+		for (ch = 0; ch < T6031_DCS_PER_AMCC; ch++) {
+			u64 addr = T6031_AMCC(k) + T6031_DCS_PG(ch);
+
+			KUNIT_EXPECT_EQ(test, addr, base + 0x200020 + 0x200000 * ch);
+			KUNIT_EXPECT_GT(test, addr, prev);
+			KUNIT_EXPECT_LE(test, addr + sizeof(u32), base + SZ_32M);
+			prev = addr;
+			count++;
+		}
+	}
+	KUNIT_EXPECT_EQ(test, count, 32U);
+	KUNIT_EXPECT_EQ(test, prev, 0x22e800020ULL);
+	for (i = 0; i < ARRAY_SIZE(old); i++) {
+		u32 preserved = old[i] & ~0x1100U;
+
+		KUNIT_EXPECT_EQ(test, T6031_DCS_PG_VALUE(old[i], 0), preserved | 0x100U);
+		KUNIT_EXPECT_EQ(test, T6031_DCS_PG_VALUE(old[i], 1), preserved | 0x1100U);
+	}
+	KUNIT_EXPECT_EQ(test, T6031_CLUSTER_CTL_PA + T6031_DRAM_ACCESS_DIS_OFF, 0x29281a030ULL);
+	KUNIT_EXPECT_LE(test, T6031_DRAM_ACCESS_DIS_OFF + sizeof(u32),
+			le64_to_cpu(j516c_reg[44][1]));
+}
+
+static void apple_sleep_test_t6031_pmu_smc(struct kunit *test)
+{
+	KUNIT_EXPECT_EQ(test, t6031_sleep_soc.pmu_usid, 0xb);
+	KUNIT_EXPECT_EQ(test, t6031_sleep_soc.pmu_sleep_reg, 0xf801);
+	KUNIT_EXPECT_EQ(test, t6031_sleep_soc.pmu_sleep_val, 0x50);
+	KUNIT_EXPECT_EQ(test, T6031_VDD_CIO_KEY, 0x706d5643U);
+	KUNIT_EXPECT_EQ(test, T6031_VDD_CIO_OFF, 0x100U);
+	KUNIT_EXPECT_EQ(test, T6031_VDD_CIO_ON, 0x101U);
+	KUNIT_EXPECT_EQ(test, T6031_SLEEP_EVENT_KEY, 0x4d425345U);
+	KUNIT_EXPECT_EQ(test, T6031_WILL_SLEEP, 0x736c7077U);
+	KUNIT_EXPECT_EQ(test, T6031_QUIESCE, 0x736c7061U);
+	KUNIT_EXPECT_NE(test, T6031_QUIESCE, 0x534c5041U);
+}
+
 static struct kunit_case apple_sleep_test_cases[] = {
+	KUNIT_CASE(apple_sleep_test_t6031_wake_masks),
+	KUNIT_CASE(apple_sleep_test_t6031_apertures),
+	KUNIT_CASE(apple_sleep_test_t6031_cluster_gates),
+	KUNIT_CASE(apple_sleep_test_t6031_dpe),
+	KUNIT_CASE(apple_sleep_test_t6031_clocks),
+	KUNIT_CASE(apple_sleep_test_t6031_keep_alive),
+	KUNIT_CASE(apple_sleep_test_t6031_dcs_pg),
+	KUNIT_CASE(apple_sleep_test_t6031_pmu_smc),
 	KUNIT_CASE(apple_sleep_test_t6031_profile),
 	KUNIT_CASE(apple_sleep_test_t6031_cpu_bits),
 	KUNIT_CASE(apple_sleep_test_cpu_start_snapshot),

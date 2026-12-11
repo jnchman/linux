@@ -131,6 +131,7 @@ struct aura_s2r_mailbox {
 #define CPU_START_STOP		0x0
 #define CPU_START_SYS		0x4
 #define CPU_START_CLUSTER(n)	(0x8 + (n) * 4)
+#define CPU_START_SNAP_WORDS	5	/* STOP, SYS, C0, C1, C2 */
 
 /* Power-gate page: reads back this value already. Purpose unknown. */
 #define PWRGATE_ON		0x80000000
@@ -774,6 +775,8 @@ struct apple_sleep_soc {
 	 * cpu_start_stride is not used.
 	 */
 	const u8 *cpu_start_first_bit;
+	/* The third cluster word may be sampled in the CPU-start trace. */
+	bool cpu_start_trace_c2;
 	/* In "clk-mux": parked in this order before the commit, with this value */
 	u32 clk_mux_parked[SLEEP_CLK_MUX_MAX];
 	unsigned int nclk_mux_parked;
@@ -2726,6 +2729,11 @@ static bool apple_sleep_wdt_same_block(const struct resource *sleep_wdt,
 	return sleep_wdt->start == wdt->start;
 }
 
+static bool apple_sleep_soc_owns_wdt(const struct apple_sleep_soc *soc, bool wd1)
+{
+	return soc && soc->ops && !soc->unavailable_reason && soc->wdt_wd1 == wd1;
+}
+
 /*
  * The sleep's safety net (WD1 with .wdt_wd1, else WD2) is the timer the watchdog drives: WD2
  * where its node has a "reconfig" region, WD1 otherwise.
@@ -2745,7 +2753,7 @@ static bool apple_sleep_dt_owns_wdt(struct device *dev, const struct resource *w
 		struct resource res;
 		int idx;
 
-		if (!of_device_is_available(np) || soc->wdt_wd1 != wd1)
+		if (!of_device_is_available(np) || !apple_sleep_soc_owns_wdt(soc, wd1))
 			continue;
 		idx = of_property_match_string(np, "reg-names", "wdt");
 		if (idx < 0 || of_address_to_resource(np, idx, &res))
@@ -2904,6 +2912,8 @@ static u32 sleep_cpu_start_bit(const struct apple_sleep *s, u64 mpidr)
 	if (s->soc->cpu_start_first_bit)
 		return BIT(s->soc->cpu_start_first_bit[sleep_cpu_cluster(s, mpidr)] +
 			   sleep_cpu_core(mpidr));
+	if (!s->soc->cpu_start_stride)
+		return 0;
 	return BIT(s->soc->cpu_start_stride * sleep_cpu_cluster(s, mpidr) +
 		   sleep_cpu_core(mpidr));
 }
@@ -3550,12 +3560,16 @@ static u64 sleep_cpu_slot_read(void __iomem *slot, unsigned int off)
 	return readq(slot + off);
 }
 
-static void sleep_cpu_start_words(struct apple_sleep *s, u32 *w)
+static void sleep_cpu_start_words(struct apple_sleep *s, u32 w[CPU_START_SNAP_WORDS])
 {
+	unsigned int clusters = min(s->soc->cpu_clusters ?: 2U,
+				    s->soc->cpu_start_trace_c2 ? 3U : 2U);
+	unsigned int i;
+
 	w[0] = readl(s->cpu_start + CPU_START_STOP);
 	w[1] = readl(s->cpu_start + CPU_START_SYS);
-	w[2] = readl(s->cpu_start + CPU_START_CLUSTER(0));
-	w[3] = readl(s->cpu_start + CPU_START_CLUSTER(1));
+	for (i = 0; i < CPU_START_SNAP_WORDS - 2; i++)
+		w[i + 2] = i < clusters ? readl(s->cpu_start + CPU_START_CLUSTER(i)) : 0;
 }
 
 static int sleep_cpu_on(u64 mpidr)
@@ -3564,7 +3578,8 @@ static int sleep_cpu_on(u64 mpidr)
 	unsigned int cluster = sleep_cpu_cluster(s, mpidr), core = sleep_cpu_core(mpidr);
 	int cpu = get_logical_index(mpidr & MPIDR_HWID_BITMASK);
 	void __iomem *slot = NULL;
-	u32 before[4], after[4], ps = 0, gate = 0, edprsr = ~0U;
+	u32 before[CPU_START_SNAP_WORDS], after[CPU_START_SNAP_WORDS];
+	u32 ps = 0, gate = 0, edprsr = ~0U;
 	u64 flag0 = 0, flag1 = 0;
 	unsigned int us = 0;
 	bool trace;
@@ -3618,6 +3633,9 @@ static int sleep_cpu_on(u64 mpidr)
 	pr_info("apple-sleep: cpu%d start %#llx: stop/sys/e/p %x/%x/%x/%x -> %x/%x/%x/%x; aura slot %s flag %llu -> %llu after %u us; ps %#x pwrgate %#x edprsr %#x\n",
 		cpu, mpidr, before[0], before[1], before[2], before[3], after[0], after[1],
 		after[2], after[3], slot ? "mapped" : "UNMAPPED", flag0, flag1, us, ps, gate, edprsr);
+	if (s->soc->cpu_start_trace_c2 && s->soc->cpu_clusters >= 3)
+		pr_info("apple-sleep: cpu%d start %#llx: c2 %x -> %x\n",
+			cpu, mpidr, before[4], after[4]);
 
 	return 0;
 }
@@ -10134,13 +10152,15 @@ static int apple_sleep_profile_validate(const struct apple_sleep_soc *soc)
 		return -ENODEV;
 	if (soc->unavailable_reason)
 		return -EOPNOTSUPP;
+	if (!soc->ops)
+		return -EINVAL;
 
 	/* Only a SoC with its own entry: what that entry calls without a test */
 	if (!soc->early_context)
 		return 0;
 	if (soc->ngate_coprocs > SLEEP_GATES_MAX || soc->nstray > BITS_PER_LONG)
 		return -EINVAL;
-	if (!soc->ops || !soc->ops->cpu_prepare || !soc->ops->cpu_restore ||
+	if (!soc->ops->cpu_prepare || !soc->ops->cpu_restore ||
 	    !soc->ops->prepare_regs || !soc->ops->undo_regs ||
 	    !soc->ops->display_off || !soc->ops->wake || !soc->ops->resume ||
 	    !soc->ops->deep_wfi_arm || !soc->ops->aic_mask_all || !soc->ops->aic_ack ||
@@ -10184,6 +10204,10 @@ static int apple_sleep_probe(struct platform_device *pdev)
 	s->soc = of_device_get_match_data(dev);
 	if (!s->soc)
 		return -ENODEV;
+	ret = apple_sleep_profile_check(s);
+	if (ret)
+		return ret;
+
 	/* The SoC's, until apple_sleep_alloc_books() reads a SoC with ps_adt's from the ADT */
 	s->ps_all = s->soc->ps_all;
 	s->ps_aon_all = s->soc->ps_aon_all;
@@ -10211,10 +10235,6 @@ static int apple_sleep_probe(struct platform_device *pdev)
 		s->spmi_notify_enable = SPMI_NOTIFY_ENABLE;
 		s->spmi_notify_ack = SPMI_NOTIFY_ACK;
 	}
-
-	ret = apple_sleep_profile_check(s);
-	if (ret)
-		return ret;
 
 	/* Reject another board or CPU layout before map_regs can program hardware. */
 	if (s->soc->cpu_clusters) {
@@ -12057,6 +12077,7 @@ static const struct apple_sleep_soc t8142_sleep_soc = {
 #include "sleep-t8122.h"
 #include "sleep-t8112.h"
 #include "sleep-t6030.h"
+#include "sleep-t6031.h"
 #include "sleep-t6020.h"
 
 /*
@@ -12077,6 +12098,7 @@ static const struct of_device_id apple_sleep_of_match[] = {
 	{ .compatible = "apple,t8112-sleep", .data = &t8112_sleep_soc },
 	{ .compatible = "apple,t8122-sleep", .data = &t8122_sleep_soc },
 	{ .compatible = "apple,t6030-sleep", .data = &t6030_sleep_soc },
+	{ .compatible = "apple,t6031-sleep", .data = &t6031_sleep_soc },
 	{ .compatible = "apple,t6020-sleep", .data = &t6020_sleep_soc },
 	{ }
 };

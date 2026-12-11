@@ -12,15 +12,25 @@ maintainers:
 description:
   The M3 Max power manager has an application-processor wake block and
   distributes power-state words across four banks. The banks are shared
-  with the power-domain providers.
+  with the power-domain providers. A separate timer commits the SoC to
+  suspend, and the SoC DPE block controls fabric power during quiesce.
 
 properties:
   compatible:
     const: apple,t6031-sleep
 
   reg:
+    description:
+      Either the legacy unnamed application-processor wake register window,
+      or the ordered named suspend-to-RAM timer commit word and SoC DPE
+      register window.
+    minItems: 1
+    maxItems: 2
+
+  reg-names:
     items:
-      - description: Application-processor wake register window
+      - const: commit
+      - const: soc-dpe
 
   apple,pmgr-banks:
     $ref: /schemas/types.yaml#/definitions/phandle-array
@@ -37,6 +47,19 @@ required:
   - reg
   - apple,pmgr-banks
 
+# The original binding describes only the unnamed wake resource.
+if:
+  required:
+    - reg-names
+then:
+  properties:
+    reg:
+      minItems: 2
+else:
+  properties:
+    reg:
+      maxItems: 1
+
 additionalProperties: false
 
 examples:
@@ -45,9 +68,11 @@ examples:
         #address-cells = <2>;
         #size-cells = <2>;
 
-        sleep-controller@2a0004000 {
+        sleep-controller@2a05c4000 {
             compatible = "apple,t6031-sleep";
-            reg = <0x2 0xa0004000 0 0x54>;
+            reg = <0x2 0xa05c4000 0 0x4>,
+                  <0x2 0x90200000 0 0x8000>;
+            reg-names = "commit", "soc-dpe";
             apple,pmgr-banks = <&pmgr1>, <&pmgr_mini>, <&pmgr>, <&pmgr_gfx>;
         };
     };

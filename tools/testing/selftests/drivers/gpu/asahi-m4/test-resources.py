@@ -199,6 +199,7 @@ pub mod g16 {
             pub static FAIL_FW_ALLOC: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
         }
         impl Factory{
+            pub fn compute_layout(&self)->&'static super::fw::work::compute::Layout{&super::fw::work::compute::V26B123}
             pub fn objects(&self,_:&super::vm::MockVm)->Objects{Objects::new()}
             pub fn objects_into(&self,vm:&super::vm::MockVm,dst:&mut core::mem::MaybeUninit<Objects>){dst.write(self.objects(vm));}
             pub fn fw_objects(&self)->Objects{Objects::new()}
@@ -5131,6 +5132,7 @@ pub mod g16 {
                 .push(
                     ComputeSlot::new_shared_in(
                         &mut oa,
+                        &g16::object::Factory,
                         k as u64,
                         &g16::object::test_unit_cmds(k as u64),
                     )
@@ -5153,6 +5155,7 @@ pub mod g16 {
                 .push(
                     ComputeSlot::new_shared_in(
                         &mut ob,
+                        &g16::object::Factory,
                         k as u64,
                         &g16::object::test_unit_cmds(k as u64),
                     )

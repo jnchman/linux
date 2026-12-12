@@ -21,6 +21,28 @@
 	aliases {
 		dcpext0 = &dcpext0;
 	};
+
+	thermal-zones {
+		soc-die-thermal {
+			thermal-sensors = <&smc_hwmon 1000>;
+			polling-delay = <1000>;
+			polling-delay-passive = <250>;
+
+			trips {
+				passive {
+					temperature = <100000>;
+					hysteresis = <0>;
+					type = "passive";
+				};
+
+				hot {
+					temperature = <110000>;
+					hysteresis = <0>;
+					type = "hot";
+				};
+			};
+		};
+	};
 };
 
 &mtp_mt {

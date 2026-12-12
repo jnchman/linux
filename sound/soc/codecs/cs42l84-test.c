@@ -1919,7 +1919,7 @@ static void cs42l84_test_resume_ring_detect_plugged(struct kunit *test)
 	priv->regs[CS42L84_HS_DET_STATUS2] = 0b00; /* bare headphone */
 
 	mutex_lock(&priv->cs42l84.irq_lock);
-	cs42l84_resume_plug_detect(&priv->cs42l84);
+	KUNIT_EXPECT_EQ(test, cs42l84_start_plug_detect(&priv->cs42l84), 0);
 	mutex_unlock(&priv->cs42l84.irq_lock);
 
 	KUNIT_EXPECT_FALSE(test, priv->cs42l84.sleep_reset);
@@ -1948,7 +1948,7 @@ static void cs42l84_test_resume_ring_detect_debouncing_then_irq(struct kunit *te
 	priv->regs[CS42L84_HS_DET_STATUS2] = 0b00;
 
 	mutex_lock(&priv->cs42l84.irq_lock);
-	cs42l84_resume_plug_detect(&priv->cs42l84);
+	KUNIT_EXPECT_EQ(test, cs42l84_start_plug_detect(&priv->cs42l84), 0);
 	mutex_unlock(&priv->cs42l84.irq_lock);
 
 	KUNIT_EXPECT_FALSE(test, priv->cs42l84.sleep_reset);
@@ -1988,7 +1988,7 @@ static void cs42l84_test_resume_ring_detect_unplugged_reverts(struct kunit *test
 	priv->regs[CS42L84_TSRS_PLUG_STATUS] = 0x00;
 
 	mutex_lock(&priv->cs42l84.irq_lock);
-	cs42l84_resume_plug_detect(&priv->cs42l84);
+	KUNIT_EXPECT_EQ(test, cs42l84_start_plug_detect(&priv->cs42l84), 0);
 	mutex_unlock(&priv->cs42l84.irq_lock);
 
 	KUNIT_EXPECT_FALSE(test, priv->cs42l84.sleep_reset);
@@ -2022,7 +2022,7 @@ static void cs42l84_test_resume_tip_sense_paths(struct kunit *test)
 	priv->unplug_on_trigger = false;
 
 	mutex_lock(&priv->cs42l84.irq_lock);
-	cs42l84_resume_plug_detect(&priv->cs42l84);
+	KUNIT_EXPECT_EQ(test, cs42l84_start_plug_detect(&priv->cs42l84), 0);
 	mutex_unlock(&priv->cs42l84.irq_lock);
 
 	KUNIT_EXPECT_FALSE(test, priv->cs42l84.sleep_reset);
@@ -2041,7 +2041,7 @@ static void cs42l84_test_resume_tip_sense_paths(struct kunit *test)
 		CS42L84_TS_PLUG | CS42L84_TS_UNPLUG;
 
 	mutex_lock(&priv->cs42l84.irq_lock);
-	cs42l84_resume_plug_detect(&priv->cs42l84);
+	KUNIT_EXPECT_EQ(test, cs42l84_start_plug_detect(&priv->cs42l84), 0);
 	mutex_unlock(&priv->cs42l84.irq_lock);
 
 	KUNIT_EXPECT_FALSE(test, priv->cs42l84.sleep_reset);
@@ -2064,7 +2064,7 @@ static void cs42l84_test_resume_tip_sense_paths(struct kunit *test)
 	priv->regs[CS42L84_TSRS_PLUG_STATUS] = 0x00;
 
 	mutex_lock(&priv->cs42l84.irq_lock);
-	cs42l84_resume_plug_detect(&priv->cs42l84);
+	KUNIT_EXPECT_EQ(test, cs42l84_start_plug_detect(&priv->cs42l84), 0);
 	mutex_unlock(&priv->cs42l84.irq_lock);
 
 	KUNIT_EXPECT_FALSE(test, priv->cs42l84.sleep_reset);
@@ -2075,6 +2075,27 @@ static void cs42l84_test_resume_tip_sense_paths(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, priv->regs[CS42L84_TSRS_PLUG_INT_MASK] &
 			CS42L84_TSRS_PLUG_VAL_MASK,
 			CS42L84_RS_PLUG | CS42L84_RS_UNPLUG);
+}
+
+static void cs42l84_test_probe_tip_headset(struct kunit *test)
+{
+	struct cs42l84_dcid_test_priv *priv = test->priv;
+	struct cs42l84_private *codec = &priv->cs42l84;
+
+	priv->regs[CS42L84_TSRS_PLUG_STATUS] = CS42L84_TSRS_PLUG_VAL_MASK;
+	priv->regs[CS42L84_HS_DET_STATUS2] = CS42L84_HS_DET_LOAD;
+
+	scoped_guard(mutex, &codec->irq_lock) {
+		KUNIT_EXPECT_EQ(test, cs42l84_start_plug_detect(codec), 0);
+		KUNIT_EXPECT_EQ(test, codec->tip_state, CS42L84_PLUG);
+		KUNIT_EXPECT_EQ(test, codec->hs_type, SND_JACK_HEADSET);
+		KUNIT_EXPECT_TRUE(test, codec->remote_active);
+		KUNIT_EXPECT_EQ(test, codec->dcid.status, CS42L84_DCID_OK);
+		KUNIT_EXPECT_EQ(test, priv->trigger_count, 1U);
+		KUNIT_EXPECT_EQ(test, priv->regs[CS42L84_TSRS_PLUG_INT_MASK], 0xf0);
+		cs42l84_remote_stop(codec);
+	}
+	cancel_delayed_work_sync(&codec->remote_poll_work);
 }
 
 static void cs42l84_test_irq_unplug_during_ring_check(struct kunit *test)
@@ -2136,7 +2157,25 @@ static void cs42l84_test_irq_mask_read_error(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, priv->num_writes, 0U);
 }
 
+static void cs42l84_test_resume_sense_read_error(struct kunit *test)
+{
+	struct cs42l84_dcid_test_priv *priv = test->priv;
+	struct cs42l84_private *codec = &priv->cs42l84;
+
+	codec->sleep_reset = true;
+	codec->hs_type = SND_JACK_HEADSET;
+	priv->fail_read_reg = CS42L84_TSRS_PLUG_STATUS;
+
+	guard(mutex)(&codec->irq_lock);
+	KUNIT_EXPECT_EQ(test, cs42l84_start_plug_detect(codec), -EIO);
+	KUNIT_EXPECT_TRUE(test, codec->sleep_reset);
+	KUNIT_EXPECT_EQ(test, codec->hs_type, SND_JACK_HEADSET);
+	KUNIT_EXPECT_EQ(test, priv->trigger_count, 0U);
+}
+
 static struct kunit_case cs42l84_dcid_test_cases[] = {
+	KUNIT_CASE(cs42l84_test_probe_tip_headset),
+	KUNIT_CASE(cs42l84_test_resume_sense_read_error),
 	KUNIT_CASE(cs42l84_test_irq_unplug_during_ring_check),
 	KUNIT_CASE(cs42l84_test_irq_sense_read_error),
 	KUNIT_CASE(cs42l84_test_irq_mask_read_error),

@@ -2452,6 +2452,28 @@ mod queue_behind_scope {
         assert_eq!(host.choose_compute_pipe(&q2, &vm1, no_w, u64::MAX, false, false), Some(0));
         assert!(host.has_compute_pipe_for_vm(&vm1, u64::MAX, false));
         assert_eq!(host.choose_compute_pipe(&q2, &vm2, no_w, u64::MAX, false, false), Some(1));
+        // G15C has 16 disjoint workqueues and one active pipe per VM.
+        for id in 2..=17 {
+            let vm=Arc::new(Vm{id,status:Status(AtomicU32::new(0)),slot:id as u32});
+            let q=Queue::new(0,2);
+            let pipe=host.choose_compute_pipe(&q,&vm,no_w,u64::MAX,false,true);
+            if id==17 {
+                assert_eq!(pipe,None);
+                assert!(!host.has_compute_pipe_for_vm(&vm,u64::MAX,false));
+                break;
+            }
+            let pipe=pipe.unwrap();
+            assert!(host.engine.flights.iter().all(|f| f.compute_pipe as usize!=pipe));
+            host.engine.flights.push(QueueBehindFlight{mesh_output:false,render_pair:0,
+                job:mk(id as u32,vm.clone(),q.clone(),1),group:vec![],first:0,count:1,
+                computes:1,renders:0,compute_pipe:pipe as u8,rt_compute:false,compute_uma_mask:0,
+                published_ns:1,target:0x100,cstamp:[0x100;16],r_ta_stamp:[0;16],
+                r_fs_stamp:[0;16],fs_target:0,initbm:false,has_timestamps:false,
+                doomed:false,recovery_suspect:false});
+            assert_eq!(host.choose_compute_pipe(&q,&vm,no_w,u64::MAX,false,true),Some(pipe));
+            assert_eq!(host.choose_compute_pipe(&q1,&vm1,no_w,u64::MAX,false,true),Some(0));
+        }
+        host.engine.flights.truncate(1);
         VM_COMPUTE_PIPES.with(|p| p.set(sizes::MAX_VM_COMPUTE_PIPES));
         // Cross-VM compute leases its own disjoint pipe (never shares VM1's active pipe 0).
         assert_eq!(host.choose_compute_pipe(&q2, &vm2, no_w, u64::MAX, false, false), Some(1));

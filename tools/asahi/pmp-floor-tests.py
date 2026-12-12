@@ -515,7 +515,7 @@ def static_checks():
     # Every store in the floor code goes through pmp_floor_write().
     writes = re.findall(r'\bwrite[bwlq](?:_relaxed)?\(', floor)
     assert writes == ['writeq(', 'writeq('], writes
-    w = block(floor, 'static void pmp_floor_write(')
+    w = block(floor, 'static bool pmp_floor_write(')
     assert 'writeq(word, f->update);' in w and 'writeq(word, f->other[i]);' in w and 'readq' not in w
     assert floor.count('f->other[f->others++] = ') == 1
     # The update alias is the PACC0 word only.
@@ -533,7 +533,7 @@ def static_checks():
                        ('static ssize_t enable_store(', 'pmp_floor_release(')]:
         assert needle in block(floor, fn), fn
     rel = block(floor, 'static void pmp_floor_release(')
-    assert 'pmp_floor_write(f, PMP_FLOOR_VALID);' in rel
+    assert '!pmp_floor_write(f, PMP_FLOOR_VALID)' in rel
     assert '.shutdown = apple_pmp_report_shutdown' in src
     assert 'devm_register_reboot_notifier' in floor and 'devm_add_action_or_reset(dev, pmp_floor_remove' in floor
     assert 'pm_sleep_ptr(&apple_pmp_report_pm_ops)' in src
@@ -547,7 +547,7 @@ def static_checks():
     # T600x floors every CPU client and never reads a request entry: the
     # single request read sits after the all-clients return in admit.
     assert admit.index('if (f->all) {') < admit.index('pmp_floor_req_read(&f->layout)')
-    assert 'request' not in block(floor, 'static void pmp_floor_raise(')
+    assert 'request' not in block(floor, 'static bool pmp_floor_raise(')
     print('pmp-floor: static source checks passed')
 
 
@@ -708,7 +708,10 @@ static unsigned long jiffies, samples;
 #define time_after_eq(a, b) ((long)((a) - (b)) >= 0)
 static void mutex_lock(int *lock) { assert(!*lock); *lock = 1; }
 static void mutex_unlock(int *lock) { assert(*lock); *lock = 0; }
-static bool apple_sleep_pmp_sram_ok(void) { return true; }
+static bool pmp_floor_available(struct pmp_floor *f) { (void)f; return true; }
+static struct { int lock; bool busy; struct pmp_floor *wake; } pmp_floor_gpu;
+#define spin_lock_irqsave(l, flags) do { assert(!*(l)); *(l) = 1; (flags) = 0; } while (0)
+#define spin_unlock_irqrestore(l, flags) do { assert(*(l)); *(l) = (flags); } while (0)
 static void pmp_floor_sample(struct pmp_floor *f) { samples++; f->primed = true; }
 static void cpus_read_lock(void) { assert(!read_locked && !hotplug_held); read_locked = true; }
 static void cpus_read_unlock(void) { assert(read_locked); read_locked = false; }
@@ -872,7 +875,8 @@ struct device { int unused; };
 struct device_node { int unused; };
 struct resource { u64 size; };
 struct apple_pmp_report_offsets { unsigned int status; bool devices_ordered, floor_ordered_slots; };
-struct apple_pmp_report { void __iomem *base; const struct apple_pmp_report_offsets *offsets; };
+struct apple_pmp_report { void __iomem *base; const struct apple_pmp_report_offsets *offsets; bool crashed; };
+#define READ_ONCE(x) (x)
 struct pmp_floor {
 	struct apple_pmp_report *rep;
 	struct device *dev;
@@ -884,7 +888,7 @@ struct pmp_floor {
 	struct pmp_floor_gov_cfg cfg;
 	struct pmp_floor_layout layout;
 	u64 on;
-	bool all, admitted, enabled, stopped, suspended;
+	bool all, admitted, enabled, stopped, suspended, resp_valid;
 	const char *why;
 	unsigned int start_polls;
 	u64 initial, word, resp[4];
@@ -924,7 +928,7 @@ static const struct apple_pmp_report_offsets offs = {
 };
 /* T6030: ID-ordered records, but the legacy floor admission. */
 static const struct apple_pmp_report_offsets offs_t6030 = { .status = 0x10, .devices_ordered = true };
-static struct apple_pmp_report rep = { regs, &offs };
+static struct apple_pmp_report rep = { .base = regs, .offsets = &offs };
 static struct pmp_floor f;
 
 /* T6031-shaped: E, PACC0, PACC1 and AGX own SOC-DEV-DVFS entries 0..3. */
@@ -1037,7 +1041,8 @@ def start_checks():
     # table error becomes retryable.
     src = SRC.read_text()
     polls = re.search(r'#define PMP_FLOOR_START_POLLS\s+(\d+)', src).group(1)
-    fns = ''.join(block(src, f) for f in ('static void pmp_floor_read_state(',
+    fns = ''.join(block(src, f) for f in ('static bool pmp_floor_available(',
+                                          'static bool pmp_floor_read_state(',
                                           'static int pmp_floor_admit(',
                                           'static void pmp_floor_start_work('))
     mutants = {
@@ -1112,6 +1117,7 @@ static struct {
 	struct pmp_floor *wake;
 } pmp_floor_gpu;
 static u64 mock_fw_now;
+static u64 ktime_get_ns(void) { return mock_fw_now; }
 static u32 mock_arch_rate = 1000;
 static u64 pmp_floor_fw_now(void) { return mock_fw_now; }
 static u32 arch_timer_get_rate(void) { return mock_arch_rate; }
@@ -1142,7 +1148,7 @@ int main(void)
 		.idle = idle,
 	};
 	unsigned int fw_pct = 0;
-	u64 fw_busy = 0;
+	u64 fw_busy = 0, now;
 
 	pmp_floor_gpu.wake = &f;
 
@@ -1188,11 +1194,11 @@ int main(void)
 	/* Previous window remains live through tick 2299 and expires naturally at 2300. */
 	mock_fw_now = 2299;
 	assert(pmp_floor_fw_demand(&f));
-	pmp_floor_gpu_busy_ns(&f, 0, NULL, &fw_pct, &fw_busy);
+	pmp_floor_gpu_busy_ns(&f, &now, NULL, &fw_pct, &fw_busy);
 	assert(fw_pct == 75 && fw_busy == 75000000ULL);
 	mock_fw_now = 2300;
 	assert(!pmp_floor_fw_demand(&f));
-	pmp_floor_gpu_busy_ns(&f, 0, NULL, &fw_pct, &fw_busy);
+	pmp_floor_gpu_busy_ns(&f, &now, NULL, &fw_pct, &fw_busy);
 	assert(fw_pct == 0 && fw_busy == 75000000ULL);
 
 	/* New live window [2200, 2300], then explicit all-zero power-transition reset. */
@@ -1205,7 +1211,7 @@ int main(void)
 	apple_pmp_floor_gpu_account(0, 0, 0, 0, 0);
 	assert(f.fw_span == 0 && f.fw_gpu_pct == 0 && f.fw_busy_ns == 155000000ULL);
 	assert(!pmp_floor_fw_demand(&f));
-	pmp_floor_gpu_busy_ns(&f, 0, NULL, &fw_pct, &fw_busy);
+	pmp_floor_gpu_busy_ns(&f, &now, NULL, &fw_pct, &fw_busy);
 	assert(fw_pct == 0 && fw_busy == 155000000ULL);
 
 	/* Stale pre-reset window cannot resurrect demand; post-reset window succeeds. */
@@ -1258,6 +1264,313 @@ int main(void)
                 print(f'pmp-floor: fw-account mutant {name} killed')
 
 
+# Exercise the actual sampler and sysfs reader with controlled interleavings.
+FLOOR_IO = r"""
+#include <assert.h>
+#include <stdbool.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/types.h>
+#define BIT_ULL(x) (1ULL << (x))
+#include "gov.h"
+typedef unsigned long long u64;
+#define NSEC_PER_MSEC PMP_FLOOR_NS_PER_MS
+#define NSEC_PER_USEC 1000ULL
+#define PMP_FLOOR_SAMPLE_MS 30
+#define PMP_FLOOR_CONFIRM_MS 1000
+#define __iomem
+#define __percpu
+#define ARRAY_SIZE(x) (sizeof(x) / sizeof((x)[0]))
+#define max(a, b) ((a) > (b) ? (a) : (b))
+#define div_u64(a, b) ((a) / (b))
+#define __ratelimit(x) false
+#define dev_dbg(...) ((void)0)
+#define dev_warn(...) ((void)0)
+#define sysfs_emit(buf, ...) snprintf(buf, 4096, __VA_ARGS__)
+#define msecs_to_jiffies(ms) (ms)
+#define time_after_eq(a, b) ((long)((a) - (b)) >= 0)
+#define for_each_possible_cpu(cpu) for ((cpu) = 0; (cpu) < 1; ++(cpu))
+#define for_each_online_cpu(cpu) for_each_possible_cpu(cpu)
+#define per_cpu_ptr(p, cpu) (&(p)[cpu])
+#define system_freezable_power_efficient_wq NULL
+#define lockdep_assert_held(l) assert((l)->held)
+#define spin_lock_irqsave(l, flags) do { assert(!*(l)); *(l) = 1; (flags) = 0; } while (0)
+#define spin_unlock_irqrestore(l, flags) do { assert(*(l)); *(l) = (flags); } while (0)
+#define READ_ONCE(x) (x)
+struct mutex { bool held; };
+struct delayed_work { bool pending; unsigned long due; };
+struct pmp_floor_idle { struct delayed_work work; };
+struct hlist_node { int unused; };
+struct notifier_block { int unused; };
+struct ratelimit_state { int unused; };
+struct apple_pmp_report { bool crashed; };
+struct device { struct pmp_floor *floor; };
+struct device_attribute;
+@FLOOR@
+static struct {
+	int lock;
+	bool busy;
+	u64 since, busy_ns, edges;
+	struct pmp_floor *wake;
+} pmp_floor_gpu;
+static unsigned long jiffies, timers;
+static bool raise_on_lock, busy_on_arm, end_in_cpu, sram = true;
+static unsigned int reads, stores, lose_after, fail_store;
+static bool crash_on_store;
+static u64 ktime_get_ns(void) { return jiffies * NSEC_PER_MSEC; }
+static u64 pmp_floor_fw_now(void) { return 0; }
+static bool apple_sleep_pmp_sram_ok(void) { return sram; }
+static struct pmp_floor *pmp_floor_of(struct device *dev) { return dev->floor; }
+static void mutex_lock(struct mutex *m)
+{
+	assert(!m->held && !pmp_floor_gpu.lock);
+	if (raise_on_lock) {
+		jiffies = 11;
+		pmp_floor_gpu.wake->raised_at = ktime_get_ns();
+		pmp_floor_gpu.wake->gov.raised = true;
+	}
+	m->held = true;
+}
+static void mutex_unlock(struct mutex *m) { assert(m->held); m->held = false; }
+static u64 readq(void *p)
+{
+	assert(sram);
+	if (++reads == lose_after)
+		sram = false;
+	return *(u64 *)p;
+}
+static void writeq(u64 v, void *p)
+{
+	assert(sram || fail_store);
+	*(u64 *)p = v;
+	if (++stores == fail_store) {
+		if (crash_on_store)
+			pmp_floor_gpu.wake->rep->crashed = true;
+		else
+			sram = false;
+	}
+}
+static bool cancel_delayed_work(struct delayed_work *w)
+{
+	bool pending = w->pending;
+	w->pending = false;
+	return pending;
+}
+static void queue_delayed_work(void *q, struct delayed_work *w, unsigned long delay)
+{
+	if (!w->pending) {
+		w->pending = true;
+		w->due = jiffies + delay;
+		++timers;
+	}
+}
+static void queue_delayed_work_on(int cpu, void *q, struct delayed_work *w, unsigned long d)
+{
+	w->pending = true;
+}
+void apple_pmp_floor_gpu_activity(bool busy);
+static void cpus_read_lock(void)
+{
+	if (busy_on_arm) {
+		busy_on_arm = false;
+		apple_pmp_floor_gpu_activity(true);
+	}
+}
+static void cpus_read_unlock(void) {}
+static void pmp_floor_sample_cpus(struct pmp_floor *f, u64 period, unsigned int *c, unsigned int *s)
+{
+	if (end_in_cpu) {
+		jiffies += 10;
+		apple_pmp_floor_gpu_activity(false);
+	}
+}
+"""
+
+FLOOR_MAIN = r"""
+int main(int argc, char **argv)
+{
+	struct apple_pmp_report rep = {};
+	struct pmp_floor_idle idle = {};
+	u64 state[8] = {0x3224}, update = 0;
+	struct pmp_floor f = {
+		.rep = &rep, .idle = &idle, .admitted = true, .enabled = true,
+		.state = state, .update = &update, .on = PMP_FLOOR_VALID | (2ULL << 32),
+		.cfg = { 80, 90, 40, 2, 500, 100 },
+	};
+	struct device dev = { &f };
+	char buf[4096];
+
+	pmp_floor_gpu.wake = &f;
+	jiffies = 10;
+	if (!strcmp(argv[1], "residency")) {
+		raise_on_lock = true;
+		f.fw_busy_ns = 7 * NSEC_PER_MSEC;
+		status_show(&dev, NULL, buf);
+		fprintf(stderr, "%s", buf);
+		assert(strstr(buf, "held_ms_total=0 held_ms_current=0 "));
+		assert(strstr(buf, "gpu_busy_ms=7 "));
+	} else if (!strcmp(argv[1], "end-edge")) {
+		apple_pmp_floor_gpu_activity(true);
+		end_in_cpu = true;
+		jiffies = 30;
+		f.primed = true;
+		pmp_floor_run(&f);
+		assert(f.last_ns == 40 * NSEC_PER_MSEC && f.gpu_pct == 75);
+	} else if (!strcmp(argv[1], "feedback")) {
+		status_show(&dev, NULL, buf);
+		assert(reads == 4);
+		lose_after = 8;
+		status_show(&dev, NULL, buf);
+		assert(strstr(buf, "dvfs_state_valid=0"));
+		f.confirm_raise = true;
+		f.target = f.on;
+		pmp_floor_check(&f, ktime_get_ns());
+		assert(f.confirm_raise && !f.raise_ok);
+		rep.crashed = true;
+		sram = true;
+		status_show(&dev, NULL, buf);
+		assert(reads == 8 && strstr(buf, "dvfs_state_valid=0"));
+	} else if (!strncmp(argv[1], "alias-", 6)) {
+		bool release = strstr(argv[1], "release");
+		u64 other[2] = {};
+		unsigned int before = release ? 3 : 0;
+
+		f.all = true;
+		f.others = 2;
+		f.other[0] = &other[0];
+		f.other[1] = &other[1];
+		f.confirm = true;
+		f.fw_active = true;
+		f.primed = true;
+		f.gov.streak = 1;
+		apple_pmp_floor_gpu_activity(true);
+		fail_store = before + 1;
+		crash_on_store = strstr(argv[1], "crash");
+		jiffies = 40;
+		pmp_floor_run(&f);
+		if (release) {
+			assert(stores == 3 && f.gov.raised && f.confirm_raise);
+			assert(update == f.on && other[0] == f.on && other[1] == f.on);
+			mutex_lock(&f.lock);
+			jiffies += 30;
+			pmp_floor_release(&f, ktime_get_ns(), "test");
+			mutex_unlock(&f.lock);
+		}
+		fprintf(stderr, "stores=%u raised=%u raises=%llu drops=%llu valid=%u\n",
+			stores - before, f.gov.raised, f.raises, f.drops, f.resp_valid);
+		assert(stores == before + 1 && reads == 4);
+		assert(update == (release ? PMP_FLOOR_VALID : f.on));
+		assert(other[0] == (release ? f.on : 0) && other[1] == other[0]);
+		assert(f.faulted && !f.fw_active && !f.resp_valid && !f.held_valid);
+		assert(!f.confirm_raise && !f.confirm_drop && !f.skipped_writes);
+		assert(f.writes == 1U + release && f.word == update);
+		assert(f.gov.raised == release && f.raises == release && !f.drops);
+		jiffies += 30;
+		status_show(&dev, NULL, buf);
+		assert(strstr(buf, "held_ms_current=0 "));
+		assert(f.held_ns == (release ? 30 * NSEC_PER_MSEC : 0));
+		assert(strstr(buf, "partial_clients=1") && strstr(buf, "dvfs_state_valid=0"));
+		assert(stores == before + 1 && reads == 4);
+		if (!crash_on_store) {
+			sram = true;
+			pmp_floor_run(&f);
+			status_show(&dev, NULL, buf);
+			assert(strstr(buf, "dvfs_state_valid=0"));
+			assert(stores == before + 1 && reads == 4);
+			mutex_lock(&f.lock);
+			pmp_floor_release(&f, ktime_get_ns(), "shutdown");
+			mutex_unlock(&f.lock);
+			assert(stores == before + 4 && update == PMP_FLOOR_VALID);
+			assert(other[0] == update && other[1] == update && !f.gov.raised);
+			assert(f.held_ns == (release ? 30 * NSEC_PER_MSEC : 0));
+		}
+	} else if (!strcmp(argv[1], "skipped")) {
+		f.primed = true;
+		f.gov.streak = 1;
+		f.confirm = true;
+		apple_pmp_floor_gpu_activity(true);
+		lose_after = 4;
+		jiffies = 40;
+		pmp_floor_run(&f);
+		assert(!stores && !f.raises && !f.gov.raised && !f.gov.transitioned);
+		assert(!f.confirm_raise && !f.writes && !f.raised_at);
+		status_show(&dev, NULL, buf);
+		assert(strstr(buf, "skipped_writes=1"));
+		sram = true;
+		jiffies = 70;
+		pmp_floor_run(&f);
+		assert(stores == 1 && f.raises == 1 && f.gov.raised && f.confirm_raise);
+		sram = false;
+		mutex_lock(&f.lock);
+		pmp_floor_release(&f, ktime_get_ns(), "test");
+		mutex_unlock(&f.lock);
+		assert(f.gov.raised && !f.drops && f.confirm_raise && !f.confirm_drop);
+		status_show(&dev, NULL, buf);
+		assert(strstr(buf, "skipped_writes=2"));
+	} else {
+		if (!strcmp(argv[1], "rearm"))
+			busy_on_arm = true;
+		else {
+			f.primed = true;
+			jiffies = 1000;
+			apple_pmp_floor_gpu_activity(true);
+			jiffies += 30;
+		}
+		pmp_floor_run(&f);
+		assert(f.gpu_pct < 40 && !idle.work.pending && f.work.pending);
+		assert(f.work.due == jiffies + 30 && timers == 1);
+		pmp_floor_run(&f);
+		assert(f.samples == 1 && timers == 1);
+		for (int i = 0; i < 2; ++i) {
+			assert(f.work.pending);
+			f.work.pending = false;
+			jiffies += 30;
+			pmp_floor_run(&f);
+		}
+		assert(f.samples == 3 && f.raises == 1 && f.gpu_pct == 100);
+		pmp_floor_gpu.wake = NULL;
+		f.stopped = true;
+		f.work.pending = false;
+		apple_pmp_floor_gpu_activity(false);
+		apple_pmp_floor_gpu_activity(true);
+		pmp_floor_run(&f);
+		assert(!f.work.pending && f.samples == 3);
+	}
+	return 0;
+}
+"""
+
+
+def floor_io_checks():
+    src = SRC.read_text()
+    decl = src[src.index('struct pmp_floor {'):src.index('/* GPU busy state,')]
+    methods = src[src.index('static bool pmp_floor_cancel_idle('):
+                  src.index('/**\n * apple_pmp_floor_gpu_account()')]
+    methods = methods.split('EXPORT_SYMBOL_GPL')[0]
+    methods += src[src.index('static u64 pmp_floor_gpu_busy_ns('):
+                   src.index('static void pmp_floor_sample_cpus(')]
+    methods += block(src, 'static void pmp_floor_sample(')
+    methods += block(src, 'static void pmp_floor_run(')
+    methods += block(src, 'static ssize_t status_show(')
+    with tempfile.TemporaryDirectory() as d:
+        d = Path(d)
+        (d / 'gov.h').write_text(HDR.read_text())
+        (d / 'io.c').write_text(FLOOR_IO.replace('@FLOOR@', decl) + methods + FLOOR_MAIN)
+        subprocess.run([os.environ.get('CC', 'cc'), '-std=gnu11', '-Wall', '-Werror',
+                        '-Wno-unused-function', '-fsanitize=undefined', '-fno-sanitize-recover=all',
+                        str(d / 'io.c'), '-o', str(d / 'io')], check=True)
+        failures = []
+        for case in ('residency', 'end-edge', 'feedback', 'skipped', 'rearm', 'diluted',
+                     'alias-raise-crash', 'alias-raise-sram', 'alias-release-crash',
+                     'alias-release-sram'):
+            result = subprocess.run([str(d / 'io'), case], capture_output=True, text=True)
+            if result.returncode:
+                failures.append(f'{case}: {result.stderr}')
+            else:
+                print(f'pmp-floor: {case} passed')
+        assert not failures, '\n'.join(failures)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--mutant', choices=sorted(MUTANTS))
@@ -1269,6 +1582,7 @@ def main():
         assert hdr.count(old) == 1, a.mutant
         hdr = hdr.replace(old, new)
     else:
+        floor_io_checks()
         static_checks()
         sampling_checks()
         hotplug_checks()

@@ -264,12 +264,35 @@ static void floor_tables_duplicate_pacc1(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, l.clients, 9U);
 }
 
+static void floor_diluted_first_sample(struct kunit *test)
+{
+	struct pmp_floor_gov g = {};
+	unsigned int pct = pmp_floor_busy_pct(30 * MS, 1030 * MS);
+	bool demand = pct >= defaults.gpu_busy_pct;
+
+	KUNIT_EXPECT_FALSE(test, pmp_floor_cpu_demand(&defaults, 79, 89));
+	KUNIT_EXPECT_TRUE(test, pmp_floor_cpu_demand(&defaults, 80, 89));
+	KUNIT_EXPECT_TRUE(test, pmp_floor_cpu_demand(&defaults, 79, 90));
+	KUNIT_EXPECT_EQ(test, pct, 2U);
+	KUNIT_EXPECT_EQ(test, pmp_floor_gov_step(&g, &defaults, 1030 * MS, demand), PMP_FLOOR_KEEP);
+	KUNIT_EXPECT_EQ(test, g.streak, 0U);
+	KUNIT_EXPECT_EQ(test, pmp_floor_gov_step(&g, &defaults, 1060 * MS, true),
+			PMP_FLOOR_KEEP);
+	KUNIT_EXPECT_EQ(test, pmp_floor_gov_step(&g, &defaults, 1090 * MS, true),
+			PMP_FLOOR_RAISE);
+	KUNIT_EXPECT_EQ(test, pmp_floor_gov_step(&g, &defaults, 1589 * MS, false),
+			PMP_FLOOR_KEEP);
+	KUNIT_EXPECT_EQ(test, pmp_floor_gov_step(&g, &defaults, 1590 * MS, false),
+			PMP_FLOOR_DROP);
+}
+
 static struct kunit_case pmp_floor_cases[] = {
 	KUNIT_CASE(floor_levels),
 	KUNIT_CASE(floor_shared_release),
 	KUNIT_CASE(floor_words),
 	KUNIT_CASE(floor_tables),
 	KUNIT_CASE(floor_busy),
+	KUNIT_CASE(floor_diluted_first_sample),
 	KUNIT_CASE(floor_raise_hold_drop),
 	KUNIT_CASE(floor_rate_limit),
 	KUNIT_CASE(floor_busy_large_counters),

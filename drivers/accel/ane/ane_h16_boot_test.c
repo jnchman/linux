@@ -56,6 +56,7 @@ struct ane_h16_sim {
 	bool lifecycle_requested;
 	u16 refuse_id;
 	bool no_ready;
+	unsigned int miss_ready;
 	bool wrong_table;
 	bool stale_table;
 	bool no_clear;
@@ -250,6 +251,10 @@ static void sim_write32(void *ctx, enum ane_h16_window w, u32 off, u32 value)
 			s->reset = false;
 		if (value == f->run && s->fault_after_run)
 			s->fault = BIT(31);
+		if (value == f->run && s->miss_ready) {
+			s->miss_ready--;
+			return;
+		}
 		if (value == f->run && !s->no_ready) {
 			s->scratch[0] = s->channel_request;
 			s->scratch[1] = s->ipc_request;
@@ -1005,6 +1010,69 @@ static void ane_h16_startup_restart_unpowered_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, s->quarantine_reads, 0U);
 }
 
+/* Miss READY, recover, then use the remaining budget for a stalled startup. */
+static void ane_h16_resume_ready_test(struct kunit *test)
+{
+	struct ane_h16_sim *s = test->priv;
+	unsigned int used = 0;
+
+	sim_use_restart(s, 0, 2);
+	KUNIT_ASSERT_EQ(test, ane_h16_run(&s->boot, ANE_H16_STARTUP), 0);
+	KUNIT_ASSERT_EQ(test, sim_restart(s), 0);
+	s->miss_ready = 1;
+	s->stall_startups = 2;
+	KUNIT_ASSERT_EQ(test, ane_h16_resume_scratch(&s->boot, &used, "wake"), 0);
+	KUNIT_EXPECT_EQ(test, used, 1U);
+	KUNIT_EXPECT_EQ(test, s->power_cycles, 2U);
+	KUNIT_EXPECT_EQ(test, ane_h16_startup_restarting(&s->boot, &used, "wake"), 0);
+	KUNIT_EXPECT_EQ(test, used, 2U);
+	KUNIT_EXPECT_EQ(test, s->power_cycles, 3U);
+	KUNIT_EXPECT_EQ(test, s->boot.restarts, 0U);
+}
+
+static void ane_h16_resume_ready_budget_test(struct kunit *test)
+{
+	struct ane_h16_sim *s = test->priv;
+	unsigned int used = 0;
+
+	sim_use_restart(s, 0, 2);
+	KUNIT_ASSERT_EQ(test, ane_h16_run(&s->boot, ANE_H16_MAP), 0);
+	s->no_ready = true;
+	KUNIT_EXPECT_EQ(test, ane_h16_resume_scratch(&s->boot, &used, "wake"), -ETIMEDOUT);
+	KUNIT_EXPECT_EQ(test, used, 2U);
+	KUNIT_EXPECT_EQ(test, s->power_cycles, 2U);
+	KUNIT_EXPECT_EQ(test, s->pins, 3U);
+	KUNIT_EXPECT_EQ(test, s->command_count, 0U);
+}
+
+static void ane_h16_resume_ready_reset_failed_test(struct kunit *test)
+{
+	struct ane_h16_sim *s = test->priv;
+	unsigned int used = 0;
+
+	sim_use_restart(s, 0, 4);
+	KUNIT_ASSERT_EQ(test, ane_h16_run(&s->boot, ANE_H16_MAP), 0);
+	s->miss_ready = 1;
+	s->restart_error = -ETIMEDOUT;
+	KUNIT_EXPECT_EQ(test, ane_h16_resume_scratch(&s->boot, &used, "wake"), -ETIMEDOUT);
+	KUNIT_EXPECT_EQ(test, used, 1U);
+	KUNIT_EXPECT_EQ(test, s->power_cycles, 1U);
+	KUNIT_EXPECT_EQ(test, s->pins, 1U);
+}
+
+static void ane_h16_resume_ready_fault_test(struct kunit *test)
+{
+	struct ane_h16_sim *s = test->priv;
+	unsigned int used = 0;
+
+	sim_use_restart(s, 0, 2);
+	KUNIT_ASSERT_EQ(test, ane_h16_run(&s->boot, ANE_H16_MAP), 0);
+	s->fault_after_run = true;
+	KUNIT_EXPECT_EQ(test, ane_h16_resume_scratch(&s->boot, &used, "wake"), -EIO);
+	KUNIT_EXPECT_EQ(test, used, 0U);
+	KUNIT_EXPECT_EQ(test, s->power_cycles, 0U);
+}
+
 /*
  * The boot after system sleep stalls too: its restarts come from a budget of
  * their own, so a restart spent at bring-up does not use them up.
@@ -1757,6 +1825,10 @@ static struct kunit_case ane_h16_boot_cases[] = {
 	KUNIT_CASE(ane_h16_startup_restart_refused_test),
 	KUNIT_CASE(ane_h16_startup_restart_unpowered_test),
 	KUNIT_CASE(ane_h16_startup_no_budget_test),
+	KUNIT_CASE(ane_h16_resume_ready_test),
+	KUNIT_CASE(ane_h16_resume_ready_budget_test),
+	KUNIT_CASE(ane_h16_resume_ready_reset_failed_test),
+	KUNIT_CASE(ane_h16_resume_ready_fault_test),
 	KUNIT_CASE(ane_h16_resume_restart_test),
 	KUNIT_CASE(ane_h16_resume_restart_budget_test),
 	KUNIT_CASE(ane_h16_startup_peer_mcache_test),

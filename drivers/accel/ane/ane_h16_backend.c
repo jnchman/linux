@@ -784,7 +784,7 @@ static int ane_h16_boot_again(struct ane_h16_device *h, unsigned int *restarts,
 	old = kmemdup(&b->transport, sizeof(*old), GFP_KERNEL);
 	if (!old)
 		return -ENOMEM;
-	ret = ane_h16_scratch_boot(b);
+	ret = ane_h16_resume_scratch(b, restarts, what);
 	if (!ret)
 		ane_fw_transport_carry_shared(&b->transport, old);
 	kfree(old);

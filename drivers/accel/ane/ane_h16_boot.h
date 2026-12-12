@@ -611,7 +611,7 @@ static inline int ane_h16_alloc(struct ane_h16_boot *b, u64 dva, size_t size,
 	return 0;
 }
 
-static inline int ane_h16_scratch_boot(struct ane_h16_boot *b)
+static inline int ane_h16_scratch_boot(struct ane_h16_boot *b, bool *ready_timeout)
 {
 	const struct ane_h16_build *f = b->build;
 	u64 ipc_bytes, heap_bytes;
@@ -619,6 +619,8 @@ static inline int ane_h16_scratch_boot(struct ane_h16_boot *b)
 	unsigned int i;
 	int ret;
 
+	if (ready_timeout)
+		*ready_timeout = false;
 	ret = ane_h16_alloc(b, f->pool_dva, f->pool_size, &b->pool);
 	if (ret)
 		return ret;
@@ -642,8 +644,11 @@ static inline int ane_h16_scratch_boot(struct ane_h16_boot *b)
 	b->ops->write32(b->ctx, ANE_H16_ENGINE, f->cpu_control, f->run);
 	b->run_ns = b->transport_ops->now_ns(b->ctx);
 	ret = ane_h16_wait(b, 7, f->ready, false);
-	if (ret)
+	if (ret) {
+		if (ready_timeout && ret == -ETIMEDOUT)
+			*ready_timeout = true;
 		return ret;
+	}
 	b->ops->log(b->ctx, "READY", f->ready, 0);
 	for (i = 0; i < ARRAY_SIZE(b->requests); i++)
 		b->requests[i] = ane_h16_read(b, i);
@@ -909,6 +914,31 @@ static inline int ane_h16_startup(struct ane_h16_boot *b)
 }
 
 /*
+ * A cold wake can stall before the first READY, before startup commands
+ * exist. No new transport has been installed at this point. Keep the old
+ * shared allocations until the caller can carry them over on success.
+ * Only a verified reset may release the CPU again. Share the wake budget
+ * with the later startup commands and never retry a failed reset.
+ */
+static inline int ane_h16_resume_scratch(struct ane_h16_boot *b, unsigned int *used,
+					 const char *what)
+{
+	bool ready_timeout;
+	int ret;
+
+	for (;;) {
+		ret = ane_h16_scratch_boot(b, &ready_timeout);
+		if (!ready_timeout || !b->ops->restart || *used >= b->max_restarts)
+			return ret;
+		b->restart_attempt = ++*used;
+		b->ops->log(b->ctx, what, *used, b->max_restarts);
+		ret = b->ops->restart(b->ctx);
+		if (ret)
+			return ret;
+	}
+}
+
+/*
  * A startup that timed out left the firmware stopped part way, with requests
  * of its own outstanding. Its rings cannot be resumed, so the engine is
  * power cycled (the backend verifies the reset) and booted again from the
@@ -926,7 +956,7 @@ static inline int ane_h16_restart(struct ane_h16_boot *b)
 	old = kmemdup(&b->transport, sizeof(*old), GFP_KERNEL);
 	if (!old)
 		return -ENOMEM;
-	ret = ane_h16_scratch_boot(b);
+	ret = ane_h16_scratch_boot(b, NULL);
 	if (!ret)
 		ane_fw_transport_carry_shared(&b->transport, old);
 	kfree(old);
@@ -992,7 +1022,7 @@ static inline int ane_h16_run(struct ane_h16_boot *b, enum ane_h16_stage stage)
 			b->stage = ANE_H16_MAP;
 	}
 	if (!ret && stage >= ANE_H16_BOOT && b->stage < ANE_H16_BOOT) {
-		ret = ane_h16_scratch_boot(b);
+		ret = ane_h16_scratch_boot(b, NULL);
 		if (!ret)
 			b->stage = ANE_H16_BOOT;
 	}

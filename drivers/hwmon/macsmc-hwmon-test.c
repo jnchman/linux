@@ -8,6 +8,8 @@
  */
 
 #include <kunit/device.h>
+#include <kunit/of.h>
+#include <kunit/platform_device.h>
 #include <kunit/static_stub.h>
 #include <kunit/test.h>
 
@@ -399,10 +401,263 @@ static void macsmc_hwmon_test_die_never_valid_and_recovery(struct kunit *test)
 }
 #endif
 
+#if IS_BUILTIN(CONFIG_SENSORS_MACSMC_HWMON) && IS_ENABLED(CONFIG_MFD_MACSMC_KUNIT_TEST) && \
+	IS_ENABLED(CONFIG_OF_OVERLAY) && IS_ENABLED(CONFIG_OF_EARLY_FLATTREE)
+#define MACSMC_TEST_OF
+
+struct hwmon_test_bus {
+	struct apple_smc smc;
+	struct platform_device *pdev;
+	bool fixed;
+	bool function;
+	u64 sample;
+	u32 die;
+	u32 gpu;
+	int error;
+	int reads;
+	int writes;
+};
+
+static int hwmon_test_info(struct apple_smc *smc, smc_key key, struct apple_smc_key_info *info)
+{
+	struct hwmon_test_bus *bus = container_of(smc, struct hwmon_test_bus, smc);
+
+	*info = (struct apple_smc_key_info) {
+		.flags = APPLE_SMC_READABLE,
+		.type_code = __SMC_KEY('f', 'l', 't', ' '),
+		.size = sizeof(u32),
+	};
+	if (key == SMC_KEY(PDTR))
+		return -ENOENT;
+	if (key == SMC_KEY(PHPC))
+		info->flags = 0;
+	if (key == SMC_KEY(SBAV))
+		info->size = 2;
+	if (key == SMC_KEY(TB0T))
+		info->type_code = SMC_KEY(ui32);
+	if (key == _SMC_KEY("Tp01") && bus->function)
+		info->flags |= APPLE_SMC_FUNCTION;
+	if (bus->fixed && (key == SMC_KEY(PSTR) || key == SMC_KEY(VD0R) ||
+			   key == SMC_KEY(ID0R))) {
+		info->type_code = SMC_KEY(ioft);
+		info->size = sizeof(u64);
+	}
+	return 0;
+}
+
+static int hwmon_test_read(struct apple_smc *smc, smc_key key, void *buf, size_t size)
+{
+	struct hwmon_test_bus *bus = container_of(smc, struct hwmon_test_bus, smc);
+	u32 value = bus->sample;
+
+	bus->reads++;
+	if (key == _SMC_KEY("Te05") || key == _SMC_KEY("Tp01"))
+		value = bus->die;
+	else if (bus->error)
+		return bus->error;
+	else if (key == _SMC_KEY("Tg0f"))
+		value = bus->gpu;
+
+	if (size == sizeof(value))
+		memcpy(buf, &value, size);
+	else if (size == sizeof(bus->sample))
+		memcpy(buf, &bus->sample, size);
+	else
+		return -EINVAL;
+	return size;
+}
+
+static int hwmon_test_write(struct apple_smc *smc, smc_key key, const void *buf, size_t size)
+{
+	struct hwmon_test_bus *bus = container_of(smc, struct hwmon_test_bus, smc);
+
+	bus->writes++;
+	return -EIO;
+}
+
+static struct hwmon_test_bus *hwmon_test_bus_init(struct kunit *test)
+{
+	struct hwmon_test_bus *bus;
+	struct platform_device *pdev;
+	struct device *parent;
+	struct device_node *np;
+
+	KUNIT_ASSERT_EQ(test, of_overlay_apply_kunit(test, macsmc_hwmon_test), 0);
+	bus = kunit_kzalloc(test, sizeof(*bus), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, bus);
+	kunit_activate_static_stub(test, apple_smc_get_key_info, hwmon_test_info);
+	kunit_activate_static_stub(test, apple_smc_read, hwmon_test_read);
+	kunit_activate_static_stub(test, apple_smc_write, hwmon_test_write);
+
+	parent = kunit_device_register(test, "smc");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, parent);
+	dev_set_drvdata(parent, &bus->smc);
+	pdev = kunit_platform_device_alloc(test, "macsmc-hwmon-test", PLATFORM_DEVID_NONE);
+	KUNIT_ASSERT_NOT_NULL(test, pdev);
+	pdev->dev.parent = parent;
+	np = of_find_node_by_path("/macsmc-hwmon-test");
+	KUNIT_ASSERT_NOT_NULL(test, np);
+	device_set_node(&pdev->dev, of_fwnode_handle(np));
+	KUNIT_ASSERT_EQ(test, kunit_platform_device_add(test, pdev), 0);
+	bus->pdev = pdev;
+	return bus;
+}
+
+static struct macsmc_hwmon *hwmon_test_channels(struct kunit *test, struct hwmon_test_bus *bus)
+{
+	struct device *dev = &bus->pdev->dev;
+	struct macsmc_hwmon *hwmon;
+
+	hwmon = devm_kzalloc(dev, sizeof(*hwmon), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, hwmon);
+	hwmon->dev = dev;
+	hwmon->smc = &bus->smc;
+	KUNIT_ASSERT_EQ(test, macsmc_hwmon_populate_sensors(hwmon, dev->of_node), 0);
+	macsmc_hwmon_parse_groups(hwmon);
+	KUNIT_ASSERT_EQ(test, macsmc_hwmon_create_infos(hwmon), 0);
+	hwmon->chip_info.ops = &macsmc_hwmon_ops;
+	hwmon->chip_info.info = hwmon->channel_infos;
+	hwmon->hwmon_dev = devm_hwmon_device_register_with_info(dev, "smc_test", hwmon,
+								&hwmon->chip_info, NULL);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, hwmon->hwmon_dev);
+	return hwmon;
+}
+
+static void hwmon_test_electrical(struct kunit *test, struct hwmon_test_bus *bus)
+{
+	static const struct {
+		enum hwmon_sensor_types type;
+		u32 input;
+		u32 label;
+		const char *name;
+		long scale;
+	} channels[] = {
+		{ hwmon_power, hwmon_power_input, hwmon_power_label, "System", 1000000 },
+		{ hwmon_in, hwmon_in_input, hwmon_in_label, "Voltage", 1000 },
+		{ hwmon_curr, hwmon_curr_input, hwmon_curr_label, "Current", 1000 },
+	};
+	struct macsmc_hwmon *hwmon = hwmon_test_channels(test, bus);
+	struct device *dev = hwmon->hwmon_dev;
+	const char *label;
+	int i;
+
+	KUNIT_ASSERT_EQ(test, hwmon->power.count, 2);
+	KUNIT_ASSERT_EQ(test, hwmon->volt.count, 1);
+	KUNIT_ASSERT_EQ(test, hwmon->curr.count, 1);
+	KUNIT_ASSERT_EQ(test, macsmc_hwmon_read_label(dev, hwmon_power, hwmon_power_label,
+						      1, &label), 0);
+	KUNIT_EXPECT_STREQ(test, label, "Rail");
+	KUNIT_ASSERT_EQ(test, hwmon->temp.count, 5);
+	KUNIT_EXPECT_NE(test, hwmon->temp.channel_info.config[1], 0);
+	KUNIT_EXPECT_EQ(test, macsmc_hwmon_is_visible(hwmon, hwmon_temp, hwmon_temp_input, 1), 0);
+	KUNIT_ASSERT_EQ(test, macsmc_hwmon_read_label(dev, hwmon_temp, hwmon_temp_label,
+						      2, &label), 0);
+	KUNIT_EXPECT_STREQ(test, label, "Last");
+
+	for (i = 0; i < ARRAY_SIZE(channels); i++) {
+		enum hwmon_sensor_types type = channels[i].type;
+		u32 attr = channels[i].input;
+		long scale = channels[i].scale;
+		long value;
+
+		KUNIT_EXPECT_EQ(test, macsmc_hwmon_is_visible(hwmon, type, attr, 0), 0444);
+		KUNIT_ASSERT_EQ(test, macsmc_hwmon_read_label(dev, type, channels[i].label,
+							      0, &label), 0);
+		KUNIT_EXPECT_STREQ(test, label, channels[i].name);
+		bus->sample = bus->fixed ? 0x18000 : 0x3fc00000; /* 1.5 */
+		KUNIT_ASSERT_EQ(test, macsmc_hwmon_read(dev, type, attr, 0, &value), 0);
+		KUNIT_EXPECT_EQ(test, value, scale * 3 / 2);
+		bus->sample = 0;
+		KUNIT_ASSERT_EQ(test, macsmc_hwmon_read(dev, type, attr, 0, &value), 0);
+		KUNIT_EXPECT_EQ(test, value, 0);
+		bus->sample = bus->fixed ? 1 : 0x37800000; /* 1/65536 */
+		KUNIT_ASSERT_EQ(test, macsmc_hwmon_read(dev, type, attr, 0, &value), 0);
+		KUNIT_EXPECT_EQ(test, value, scale / 65536);
+		if (!bus->fixed) {
+			bus->sample = 0xbfc00000; /* -1.5 */
+			KUNIT_ASSERT_EQ(test, macsmc_hwmon_read(dev, type, attr, 0, &value), 0);
+			KUNIT_EXPECT_EQ(test, value, -scale * 3 / 2);
+			bus->sample = 0x7f800000;
+			KUNIT_EXPECT_EQ(test, macsmc_hwmon_read(dev, type, attr, 0, &value),
+					-ENODATA);
+		}
+		bus->error = 2;
+		KUNIT_EXPECT_EQ(test, macsmc_hwmon_read(dev, type, attr, 0, &value), -EIO);
+		bus->error = -ETIMEDOUT;
+		KUNIT_EXPECT_EQ(test, macsmc_hwmon_read(dev, type, attr, 0, &value), -ETIMEDOUT);
+		bus->error = 0;
+		KUNIT_EXPECT_EQ(test, macsmc_hwmon_write(dev, type, attr, 0, 1), -EOPNOTSUPP);
+	}
+}
+
+static void macsmc_hwmon_test_electrical_scaling(struct kunit *test)
+{
+	struct hwmon_test_bus *bus = hwmon_test_bus_init(test);
+
+	hwmon_test_electrical(test, bus);
+	bus->fixed = true;
+	hwmon_test_electrical(test, bus);
+	KUNIT_EXPECT_EQ(test, bus->writes, 0);
+}
+
+static void macsmc_hwmon_test_groups_of(struct kunit *test)
+{
+	static const struct {
+		u32 die;
+		u32 gpu;
+		int error;
+		int expected;
+	} samples[] = {
+		{ 0x42200000, 0, -ETIMEDOUT, -ETIMEDOUT },
+		{ 0x7fc00000, 0x7fc00000, 0, -ENODATA },
+		{ 0x42200000, 0, 2, -EIO },
+		{ 0x42200000, 0x7fc00000, 0, -ENODATA },
+		{ 0x42200000, 0x43170000, 0, -ERANGE },
+		{ 0x42200000, 0x40936c8b, 0, -ENODATA },
+		{ 0x42200000, 0x42480000, 0, 0 },
+	};
+	struct hwmon_test_bus *bus = hwmon_test_bus_init(test);
+	struct macsmc_hwmon *hwmon;
+	struct device *dev;
+	const char *label;
+	int i;
+
+	bus->function = true;
+	hwmon = hwmon_test_channels(test, bus);
+	dev = hwmon->hwmon_dev;
+	KUNIT_ASSERT_EQ(test, hwmon->group_count, 1);
+	KUNIT_ASSERT_EQ(test, hwmon->temp.count, 5);
+	KUNIT_EXPECT_EQ(test, hwmon->temp.channel_info.config[6], 0);
+	KUNIT_ASSERT_EQ(test, macsmc_hwmon_read_label(dev, hwmon_temp, hwmon_temp_label,
+						      5, &label), 0);
+	KUNIT_EXPECT_STREQ(test, label, "Pair max");
+	KUNIT_EXPECT_EQ(test, macsmc_hwmon_is_visible(hwmon, hwmon_temp, hwmon_temp_input, 5),
+			0444);
+	KUNIT_EXPECT_EQ(test, bus->reads, 0);
+	for (i = 0; i < ARRAY_SIZE(samples); i++) {
+		long value = LONG_MIN;
+
+		bus->die = samples[i].die;
+		bus->gpu = samples[i].gpu;
+		bus->error = samples[i].error;
+		KUNIT_EXPECT_EQ(test, macsmc_hwmon_read(dev, hwmon_temp, hwmon_temp_input,
+							5, &value), samples[i].expected);
+		KUNIT_EXPECT_EQ(test, value, samples[i].expected ? LONG_MIN : 50000L);
+	}
+	for (i = 0; i < hwmon->temp.count; i++)
+		KUNIT_EXPECT_FALSE(test, hwmon->temp.sensors[i].die_seen);
+	KUNIT_EXPECT_EQ(test, bus->writes, 0);
+}
+#endif
+
 static struct kunit_case macsmc_hwmon_test_cases[] = {
 	KUNIT_CASE(macsmc_hwmon_test_failed_temp_keeps_slot),
 	KUNIT_CASE(macsmc_hwmon_test_temp_label),
 	KUNIT_CASE(macsmc_hwmon_test_find_temp),
+#ifdef MACSMC_TEST_OF
+	KUNIT_CASE(macsmc_hwmon_test_electrical_scaling),
+	KUNIT_CASE(macsmc_hwmon_test_groups_of),
+#endif
 #if IS_ENABLED(CONFIG_THERMAL) && IS_ENABLED(CONFIG_MFD_MACSMC_KUNIT_TEST)
 	KUNIT_CASE(macsmc_hwmon_test_group_members),
 	KUNIT_CASE(macsmc_hwmon_test_group_read),

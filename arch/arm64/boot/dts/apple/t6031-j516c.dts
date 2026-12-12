@@ -19,7 +19,29 @@
 	model = "Apple MacBook Pro (16-inch, M3 Max, 16 CPU cores, Nov 2023)";
 
 	aliases {
+		atcphy3 = &atcphy3;
 		dcpext0 = &dcpext0;
+		sio = &sio;
+	};
+
+	dpaudio1: audio-controller-1 {
+		compatible = "apple,t6031-dpaudio", "apple,dpaudio";
+		dmas = <&sio 0x66>;
+		dma-names = "tx";
+		power-domains = <&ps_dpa1>;
+
+		ports {
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			port@0 {
+				reg = <0>;
+
+				dpaudio1_dcpext: endpoint {
+					remote-endpoint = <&dcpext0_audio>;
+				};
+			};
+		};
 	};
 
 	thermal-zones {
@@ -277,12 +299,69 @@
 	status = "okay";
 };
 
+&smc_gpio {
+	/* Keep the NFC enable and add the two converter power outputs. */
+	apple,output-templates = <0xe 0x00800000>, <0xf 0x00800000>, <0x1a 0>;
+};
+
+/* The fourth ATC is a DP-only connection to the on-board HDMI converter. */
+&atcphy3 {
+	status = "okay";
+
+	ports {
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		port@2 {
+			reg = <2>;
+
+			atcphy3_dp: endpoint {
+				remote-endpoint = <&dcpext0_dpout>;
+			};
+		};
+	};
+};
+
 /*
- * External display on any of the three USB-C ports: dcpext0 is crossbar state 0
- * of each ATC and its DPTX target is the ATC index. The display gate enables it
- * and the routes once the boot loader has readied its firmware.
+ * dcpext0 drives HDMI or one of the three USB-C ports. Keep all four
+ * crossbars disabled until the display gate admits the firmware.
  */
 &dcpext0 {
+	apple,connector-type = "HDMI-A";
+	hdmi-hpd-gpios = <&pinctrl_aop 42 GPIO_ACTIVE_HIGH>;
+	hdmi-pwren-gpios = <&smc_gpio 15 GPIO_ACTIVE_HIGH>;
+	dp2hdmi-pwren-gpios = <&smc_gpio 26 GPIO_ACTIVE_HIGH>;
+
+	phys = <&atcphy3 PHY_TYPE_DP>, <&atcphy0 PHY_TYPE_DP>,
+	       <&atcphy1 PHY_TYPE_DP>, <&atcphy2 PHY_TYPE_DP>;
+	phy-names = "dp-phy", "typec0", "typec1", "typec2";
+	mux-controls = <&atcphy3_xbar 0>, <&atcphy0_xbar 0>,
+		       <&atcphy1_xbar 0>, <&atcphy2_xbar 0>;
+	mux-control-names = "dp-xbar", "typec0", "typec1", "typec2";
+	mux-index = <0>;
+	apple,dptx-phy = <3>;
+
+	ports {
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		port@0 {
+			reg = <0>;
+
+			dcpext0_audio: endpoint {
+				remote-endpoint = <&dpaudio1_dcpext>;
+			};
+		};
+
+		port@1 {
+			reg = <1>;
+
+			dcpext0_dpout: endpoint {
+				remote-endpoint = <&atcphy3_dp>;
+			};
+		};
+	};
+
 	typec-routes {
 		#address-cells = <1>;
 		#size-cells = <0>;
@@ -367,6 +446,11 @@
  */
 &ps_nub_ocla {
 	/delete-property/ apple,always-on;
+};
+
+/* The boot loader enables SIO after providing its firmware. */
+&sio_mbox {
+	status = "okay";
 };
 
 /* The ASC window ends at its mailbox (sio_mbox, +0x8000), as on T6030 and T6041. */

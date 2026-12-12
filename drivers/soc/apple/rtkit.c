@@ -624,11 +624,49 @@ static int apple_rtkit_alloc_shmem(struct apple_rtkit *rtk, u8 ep,
 	return apple_rtkit_alloc_first_shmem(rtk, ep, buffer);
 }
 
+static void apple_rtkit_free_buffer(struct apple_rtkit *rtk,
+				    struct apple_rtkit_shmem *bfr)
+{
+	if (bfr->size == 0)
+		return;
+
+	if (bfr == &rtk->crashlog_buffer && rtk->crashlog_placed) {
+		memunmap(bfr->buffer);
+		rtk->crashlog_placed = false;
+	} else if (rtk->ops->shmem_destroy) {
+		rtk->ops->shmem_destroy(rtk->cookie, bfr);
+	} else if (bfr->buffer) {
+		dma_free_coherent(rtk->dev, bfr->size, bfr->buffer, bfr->iova);
+	}
+
+	bfr->buffer = NULL;
+	bfr->iomem = NULL;
+	bfr->iova = 0;
+	bfr->size = 0;
+	bfr->is_mapped = false;
+	bfr->needs_dma_sync = false;
+	bfr->private = NULL;
+}
+
+/* OSLog uses 4 KiB page numbers and byte counts, the other endpoints the reverse. */
+static bool apple_rtkit_buffer_fits(u8 ep, const struct apple_rtkit_shmem *bfr)
+{
+	if (ep == APPLE_RTKIT_EP_OSLOG)
+		return IS_ALIGNED(bfr->iova, SZ_4K) &&
+		       FIELD_FIT(APPLE_RTKIT_OSLOG_IOVA, bfr->iova >> 12) &&
+		       FIELD_FIT(APPLE_RTKIT_OSLOG_SIZE, bfr->size);
+
+	return IS_ALIGNED(bfr->size, SZ_4K) &&
+	       FIELD_FIT(APPLE_RTKIT_BUFFER_REQUEST_IOVA, bfr->iova) &&
+	       FIELD_FIT(APPLE_RTKIT_BUFFER_REQUEST_SIZE, bfr->size >> 12);
+}
+
 static int apple_rtkit_common_rx_get_buffer(struct apple_rtkit *rtk,
 					    struct apple_rtkit_shmem *buffer,
 					    u8 ep, u64 msg)
 {
 	struct apple_rtkit_shmem request = {};
+	bool live = buffer->size;
 	u64 reply;
 	int err;
 
@@ -658,7 +696,7 @@ static int apple_rtkit_common_rx_get_buffer(struct apple_rtkit *rtk,
 	 * one; a different geometry needs a confirmed firmware restart (reinit)
 	 * first.
 	 */
-	if (buffer->size) {
+	if (live) {
 		if (request.size != buffer->size ||
 		    (request.iova != buffer->iova &&
 		     (request.iova || buffer->is_mapped))) {
@@ -678,9 +716,12 @@ static int apple_rtkit_common_rx_get_buffer(struct apple_rtkit *rtk,
 
 	if ((rtk->ops->flags & APPLE_RTKIT_FIRMWARE_OWNED_CRASHLOG) &&
 	    ep == APPLE_RTKIT_EP_CRASHLOG && request.iova) {
+		err = apple_rtkit_send_message(rtk, ep, msg, NULL, false);
+		if (err)
+			goto error;
 		*buffer = request;
 		buffer->is_mapped = true;
-		return apple_rtkit_send_message(rtk, ep, msg, NULL, false);
+		return 0;
 	}
 
 	if (ep == APPLE_RTKIT_EP_CRASHLOG && request.iova &&
@@ -710,6 +751,11 @@ static int apple_rtkit_common_rx_get_buffer(struct apple_rtkit *rtk,
 	if (err)
 		goto error;
 	*buffer = request;
+	if (!buffer->is_mapped && !apple_rtkit_buffer_fits(ep, buffer)) {
+		apple_rtkit_free_buffer(rtk, buffer);
+		err = -ERANGE;
+		goto error;
+	}
 
 reply:
 	if (!buffer->is_mapped) {
@@ -730,45 +776,27 @@ reply:
 			reply |= FIELD_PREP(APPLE_RTKIT_BUFFER_REQUEST_IOVA,
 					    buffer->iova);
 		}
-		apple_rtkit_send_message(rtk, ep, reply, NULL, false);
 	} else if (apple_rtkit_coproc_places_buffers(rtk) ||
 		   (apple_rtkit_firmware_owns_crashlog(rtk) &&
 		    ep == APPLE_RTKIT_EP_CRASHLOG)) {
 		/* acknowledge the co-processor's own buffer with its request */
-		apple_rtkit_send_message(rtk, ep, msg, NULL, false);
+		reply = msg;
+	} else {
+		return 0;
 	}
 
-	return 0;
+	/* A failed mailbox send wrote neither word. Keep any previously advertised buffer. */
+	err = apple_rtkit_send_message(rtk, ep, reply, NULL, false);
+	if (!err)
+		return 0;
+	if (!live)
+		apple_rtkit_free_buffer(rtk, buffer);
 
 error:
 	dev_err(rtk->dev,
 		"RTKit: failed buffer request ep=%#x for 0x%zx bytes at %pad msg=%#llx (%d)\n",
 		ep, request.size, &request.iova, msg, err);
 	return err;
-}
-
-static void apple_rtkit_free_buffer(struct apple_rtkit *rtk,
-				    struct apple_rtkit_shmem *bfr)
-{
-	if (bfr->size == 0)
-		return;
-
-	if (bfr == &rtk->crashlog_buffer && rtk->crashlog_placed) {
-		memunmap(bfr->buffer);
-		rtk->crashlog_placed = false;
-	} else if (rtk->ops->shmem_destroy) {
-		rtk->ops->shmem_destroy(rtk->cookie, bfr);
-	} else if (bfr->buffer) {
-		dma_free_coherent(rtk->dev, bfr->size, bfr->buffer, bfr->iova);
-	}
-
-	bfr->buffer = NULL;
-	bfr->iomem = NULL;
-	bfr->iova = 0;
-	bfr->size = 0;
-	bfr->is_mapped = false;
-	bfr->needs_dma_sync = false;
-	bfr->private = NULL;
 }
 
 static int apple_rtkit_kdebug_alloc_buffer(struct apple_rtkit *rtk,
@@ -788,9 +816,15 @@ static int apple_rtkit_kdebug_alloc_buffer(struct apple_rtkit *rtk,
 	buffer->is_mapped = false;
 
 	err = apple_rtkit_alloc_shmem(rtk, APPLE_RTKIT_EP_DEBUG, buffer);
-	if (err)
-		buffer->size = 0;
-	return err;
+	if (err) {
+		memset(buffer, 0, sizeof(*buffer));
+		return err;
+	}
+	if (!FIELD_FIT(APPLE_RTKIT_KDEBUG_DATA, buffer->iova)) {
+		apple_rtkit_free_buffer(rtk, buffer);
+		return -ERANGE;
+	}
+	return 0;
 }
 
 /*
@@ -936,6 +970,9 @@ static int apple_rtkit_coreanalytics_get_buffer(struct apple_rtkit *rtk, u64 msg
 			goto free_buffer;
 		ret = apple_rtkit_send_message(rtk, APPLE_RTKIT_EP_COREANALYTICS,
 					       reply, NULL, false);
+		/* A full FIFO timed out before the address was sent. */
+		if (ret == -ETIMEDOUT)
+			goto free_buffer;
 		/* Retain memory until teardown if delivery status is uncertain. */
 		if (ret)
 			return ret;
@@ -1026,7 +1063,10 @@ static int apple_rtkit_crashlog_map(struct apple_rtkit *rtk, u64 msg)
 	bfr->is_mapped = true;
 	rtk->crashlog_placed = true;
 
-	return apple_rtkit_send_message(rtk, APPLE_RTKIT_EP_CRASHLOG, msg, NULL, false);
+	ret = apple_rtkit_send_message(rtk, APPLE_RTKIT_EP_CRASHLOG, msg, NULL, false);
+	if (ret)
+		apple_rtkit_free_buffer(rtk, bfr);
+	return ret;
 }
 
 #define APPLE_RTKIT_CRASHLOG_LATE_POLL_MS 250
@@ -1177,13 +1217,7 @@ static void apple_rtkit_crashlog_rx(struct apple_rtkit *rtk, u64 msg)
 			dev_err(rtk->dev,
 				"RTKit: firmware-owned crash log at DVA %pad (0x%zx bytes)\n",
 				&rtk->crashlog_buffer.iova, rtk->crashlog_buffer.size);
-		if (READ_ONCE(rtk->ans_hold))
-			apple_rtkit_ans_fail(rtk, -EIO);
-		rtk->crashed = true;
-		apple_sleep_coproc_crashed(rtk->dev);
-		if (rtk->ops->crashed)
-			rtk->ops->crashed(rtk->cookie, NULL, 0);
-		return;
+		goto crashed;
 	}
 
 	/*
@@ -1231,6 +1265,9 @@ no_log:
 	await_log = !test_bit(APPLE_RTKIT_EP_CRASHLOG, rtk->endpoints);
 
 crashed:
+	/* Another notice may arrive while the first one's late log is pending. */
+	if (rtk->crashed)
+		return;
 	if (READ_ONCE(rtk->ans_hold))
 		apple_rtkit_ans_fail(rtk, -EIO);
 	rtk->crashed = true;
@@ -2398,11 +2435,14 @@ static int apple_rtkit_send_start_ep(struct apple_rtkit *rtk, u8 endpoint)
 	u64 msg;
 	int ret;
 
+	if (READ_ONCE(rtk->shutting_down))
+		return -ESHUTDOWN;
+
 	msg = FIELD_PREP(APPLE_RTKIT_MGMT_STARTEP_EP, endpoint);
 	msg |= APPLE_RTKIT_MGMT_STARTEP_FLAG;
 	ret = apple_rtkit_management_send(rtk, APPLE_RTKIT_MGMT_STARTEP, msg);
 	/* A mailbox FIFO timeout returns before either message word is written. */
-	if (ret == -ETIMEDOUT) {
+	if (ret == -ETIMEDOUT && !READ_ONCE(rtk->shutting_down)) {
 		dev_warn(rtk->dev, "RTKit: Retrying unsent endpoint start 0x%02x\n",
 			 endpoint);
 		ret = apple_rtkit_management_send(rtk, APPLE_RTKIT_MGMT_STARTEP, msg);
@@ -2564,16 +2604,8 @@ static int apple_rtkit_inherit_buffers(
 		    (!b->shmem.buffer && !b->shmem.iomem) ||
 		    (b->shmem.buffer && b->shmem.iomem))
 			return -EINVAL;
-		if (b->endpoint == APPLE_RTKIT_EP_OSLOG) {
-			if (b->shmem.iova & 0xfff ||
-			    !FIELD_FIT(APPLE_RTKIT_OSLOG_IOVA, b->shmem.iova >> 12) ||
-			    !FIELD_FIT(APPLE_RTKIT_OSLOG_SIZE, b->shmem.size))
-				return -EINVAL;
-		} else if (b->shmem.size & 0xfff ||
-			   !FIELD_FIT(APPLE_RTKIT_BUFFER_REQUEST_IOVA, b->shmem.iova) ||
-			   !FIELD_FIT(APPLE_RTKIT_BUFFER_REQUEST_SIZE, b->shmem.size >> 12)) {
+		if (!apple_rtkit_buffer_fits(b->endpoint, &b->shmem))
 			return -EINVAL;
-		}
 		*dst = b->shmem;
 	}
 	return 0;

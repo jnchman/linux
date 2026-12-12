@@ -841,7 +841,7 @@ int asahi_g16_clpc_gpu_get(struct device *dev, struct apple_clpc_gpu **out)
 	int ret = apple_clpc_gpu_get(dev, out);
 
 	if (ret == -ENODEV) {
-		dev_warn(dev, "no CLPC: GPU work gets no memory floor\n");
+		dev_warn(dev, "CLPC unavailable, skipping the GPU demand vote\n");
 		*out = NULL;
 		return 0;
 	}

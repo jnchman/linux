@@ -44,6 +44,15 @@ impl ErrorEvent {
     }
 }
 
+/// Only a qualified power-down observation can supply an idle sample.
+#[derive(Clone, Copy)]
+pub(super) enum PowerObservation {
+    Active(u32),
+    Gated,
+    Stopped,
+    ReadError,
+}
+
 pub(crate) struct Events {
     pub(crate) compute_events: u32,
     pub(crate) fs_events: u32,
@@ -64,6 +73,9 @@ pub(crate) struct Events {
     pub(crate) stats_max_age_ns: u64,
     pub(crate) stats_suspended: bool,
     pub(crate) stats_powered: bool,
+    pub(super) observations: [u64; 4],
+    pub(super) invalidations: u64,
+    pub(super) observation_unknown: bool,
     pub(crate) stats_epoch: u64,
     pub(crate) stats_discard: bool,
     pub(crate) stats_cutoff: Option<u32>,
@@ -93,6 +105,9 @@ impl Events {
             stats_max_age_ns: super::stats::MAX_AGE_NS,
             stats_suspended: false,
             stats_powered: true,
+            observations: [0; 4],
+            invalidations: 0,
+            observation_unknown: false,
             stats_epoch: 0,
             stats_discard: false,
             stats_cutoff: None,
@@ -112,9 +127,11 @@ impl Events {
         self.telemetry = Telemetry::new(protocol, max_pstate);
         self.stats_max_age_ns = max_age_ns;
         self.invalidate_statistics();
+        self.invalidations = 0;
     }
 
     pub(crate) fn invalidate_statistics(&mut self) {
+        self.invalidations = self.invalidations.saturating_add(1);
         self.telemetry.invalidate();
         self.stats_discard = true;
         self.stats_cutoff = None;
@@ -129,12 +146,32 @@ impl Events {
         self.stats_suspended
     }
 
-    pub(crate) fn observe_statistics_power(&mut self, ring: &Ring, powered: bool, epoch: u64) {
+    pub(super) fn observe_statistics_power(
+        &mut self,
+        ring: &Ring,
+        observation: PowerObservation,
+        epoch: u64,
+    ) -> Option<u32> {
+        let (index, row) = match observation {
+            PowerObservation::Active(row) => (0, Some(row)),
+            PowerObservation::Gated => (1, None),
+            PowerObservation::Stopped => (2, None),
+            PowerObservation::ReadError => (3, None),
+        };
+        self.observations[index] = self.observations[index].saturating_add(1);
+        self.observation_unknown = matches!(
+            observation,
+            PowerObservation::Stopped | PowerObservation::ReadError
+        );
+        let powered = row.is_some();
         if !powered || !self.stats_powered || epoch != self.stats_epoch {
-            if powered {
+            if epoch != self.stats_epoch || self.stats_quarantined {
                 self.telemetry.invalidate();
-            } else {
-                self.telemetry.gate();
+            }
+            match observation {
+                PowerObservation::Gated if !self.stats_quarantined => self.telemetry.gate(),
+                PowerObservation::Active(_) => self.telemetry.invalidate(),
+                _ => self.invalidate_statistics(),
             }
             if !self.stats_quarantined {
                 match ring.state.r32(STATE_WRITE) {
@@ -150,6 +187,7 @@ impl Events {
         }
         self.stats_powered = powered;
         self.stats_epoch = epoch;
+        row
     }
 
     pub(crate) fn read_statistics(&self, now_ns: u64) -> Readout {

@@ -744,6 +744,17 @@ for(int up=0;up<2;up++)for(int fail=0;fail<2;fail++) {
  assert(devinfo.d3_suspended && resumed_calls==1 && last_resumed_err==-ENODEV);
  assert(!removes && !probes);
  assert(brcmf_pcie_quick_check_isr(0,&devinfo)==IRQ_NONE && bar_reads==0);cases++;
+ /* An all-ones BAR read cannot prove firmware retention after D3. */
+ for(int owned=0;owned<2;owned++) {
+  reset();sleep_owned=owned;
+  assert(!brcmf_pcie_pm_enter_D3(&device));
+  retain=0xffffffffU;
+  assert(brcmf_pcie_pm_leave_D3(&device)==(owned?-EUCLEAN:0));
+  assert(!d0_informs && !devinfo.intr && devinfo.d3_suspended);
+  assert(bus.state==BRCMF_BUS_DOWN && msgbuf.tx_suspended && !devinfo.timer);
+  assert(removes==!owned && probes==!owned && resumed_calls==owned);
+  assert(!owned || last_resumed_err==-EUCLEAN);cases++;
+ }
  /* An owned-sleep -EUCLEAN early return (no reprobe) keeps d3_suspended set
   * so subsequent MSIs do not read BAR0. */
  reset();
@@ -1047,9 +1058,9 @@ def main():
             'if (false) {\n'
             '\t\t\tbrcmf_err(bus, "PCIe device absent on s2idle resume')
     elif args.mutation == 's2idle-d0-cold-reprobe':
-        body = body.replace('if (intmask != 0 && intmask != 0xffffffff)', 'if (true)')
+        body = body.replace('if (intmask != 0 && intmask != 0xffffffff)', 'if (true)', 1)
     elif args.mutation == 's2idle-d0-allones-reprobe':
-        body = body.replace('if (intmask != 0 && intmask != 0xffffffff)', 'if (intmask != 0)')
+        body = body.replace('if (intmask != 0 && intmask != 0xffffffff)', 'if (intmask != 0)', 1)
     code = PREFIX.replace('/* STOP_REASONS */', reasons) + CALLBACK_STUBS + body + MAIN
 
     def run(out):

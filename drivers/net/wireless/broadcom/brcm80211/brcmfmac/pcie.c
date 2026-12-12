@@ -3965,7 +3965,7 @@ static int brcmf_pcie_pm_leave_D3(struct device *dev)
 
 	/* Check if device is still up and running, if so we are ready */
 	intmask = brcmf_pcie_read_pcie32(devinfo, devinfo->reginfo->intmask);
-	if (intmask != 0) {
+	if (intmask != 0 && intmask != 0xffffffff) {
 		brcmf_dbg(PCIE, "Try to wakeup device....\n");
 		/* Set the device up, so we can write the MB data message in ring mode */
 		devinfo->state = BRCMFMAC_PCIE_STATE_UP;

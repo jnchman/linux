@@ -1278,10 +1278,103 @@ static void apple_nvme_test_dma_revoke_retry(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, list_empty(&anv->kept_shmem));
 }
 
+/* The NVMMU invalidation register is shared by admin and I/O tags. */
+static void apple_nvme_test_bad_cid(struct kunit *test)
+{
+	struct apple_nvme_test_ctx *ctx = apple_nvme_test_ctx(test, &apple_nvme_t8103_hw);
+	struct apple_nvme *anv = ctx->anv;
+	struct request *req = apple_nvme_test_start(test, ctx);
+
+	apple_nvme_test_account_irq(anv, &anv->ioq, req);
+	apple_nvme_test_set_reg(anv, APPLE_NVMMU_TCB_INVAL, 0x1234);
+	apple_nvme_test_post(&anv->adminq, req);
+	KUNIT_EXPECT_TRUE(test, apple_nvme_handle_cq(&anv->adminq, true));
+	KUNIT_EXPECT_EQ(test, apple_nvme_test_reg(anv, APPLE_NVMMU_TCB_INVAL), 0x1234);
+	KUNIT_EXPECT_EQ(test, anv->irq_inflight, 1U);
+	KUNIT_EXPECT_EQ(test, blk_mq_rq_state(req), MQ_RQ_IN_FLIGHT);
+	KUNIT_EXPECT_EQ(test, apple_nvme_timeout(req), BLK_EH_RESET_TIMER);
+	apple_nvme_test_post(&anv->ioq, req);
+	apple_nvme_reap_and_cancel(anv, true);
+	KUNIT_EXPECT_EQ(test, anv->irq_inflight, 0U);
+	KUNIT_EXPECT_NE(test, ctx->ended, 0UL);
+}
+
+/* No CID generation on ANS. A duplicate may arrive before the batch is ended. */
+static void apple_nvme_test_duplicate_in_batch(struct kunit *test)
+{
+	struct apple_nvme_test_ctx *ctx = apple_nvme_test_ctx(test, &apple_nvme_t8103_hw);
+	struct apple_nvme *anv = ctx->anv;
+	struct request *req = apple_nvme_test_start(test, ctx);
+	struct rq_list direct = {};
+	unsigned long flags;
+
+	anv->ctrl.quirks |= NVME_QUIRK_SKIP_CID_GEN;
+	req->cmd_flags |= REQ_POLLED;
+	apple_nvme_test_post(&anv->ioq, req);
+	KUNIT_ASSERT_FALSE(test, blk_mq_complete_request_remote(req));
+	apple_nvme_test_set_reg(anv, APPLE_NVMMU_TCB_INVAL, 0x1234);
+	spin_lock_irqsave(&anv->lock, flags);
+	apple_nvme_poll_cq(&anv->ioq, NULL, &direct);
+	spin_unlock_irqrestore(&anv->lock, flags);
+	KUNIT_EXPECT_TRUE(test, rq_list_empty(&direct));
+	KUNIT_EXPECT_EQ(test, apple_nvme_test_reg(anv, APPLE_NVMMU_TCB_INVAL), 0x1234);
+	apple_nvme_complete_rq(req);
+	KUNIT_EXPECT_NE(test, ctx->ended, 0UL);
+}
+
+static void apple_nvme_test_crash_reset_gate(struct kunit *test)
+{
+	struct apple_nvme *anv = apple_nvme_test_anv(test, &apple_nvme_t8103_hw);
+	struct apple_nvme_test_sleep s = {};
+
+	apple_nvme_test_sleep_init(test, anv, &s);
+	apple_nvme_rtkit_crashed(anv, NULL, 0);
+	flush_work(&anv->ctrl.reset_work);
+	KUNIT_EXPECT_EQ(test, s.resets, 0U);
+
+	apple_nvme_set_reset_ready(anv, true);
+	apple_nvme_rtkit_crashed(anv, NULL, 0);
+	apple_nvme_rtkit_crashed(anv, NULL, 0);
+	flush_work(&anv->ctrl.reset_work);
+	KUNIT_EXPECT_EQ(test, s.resets, 1U);
+	KUNIT_EXPECT_EQ(test, nvme_ctrl_state(&anv->ctrl), NVME_CTRL_RESETTING);
+
+	WRITE_ONCE(anv->ctrl.state, NVME_CTRL_LIVE);
+	WRITE_ONCE(anv->removing, true);
+	apple_nvme_rtkit_crashed(anv, NULL, 0);
+	flush_work(&anv->ctrl.reset_work);
+	KUNIT_EXPECT_EQ(test, s.resets, 1U);
+}
+
+static void apple_nvme_test_ans2_power_policy(struct kunit *test)
+{
+	static const char compat[] = "apple,t6031-nvme-ans2\0apple,t8103-nvme-ans2";
+	struct property prop = { .name = "compatible", .value = (void *)compat,
+				 .length = sizeof(compat) };
+	struct device_node node = { .properties = &prop };
+	struct request flush = { .cmd_flags = REQ_OP_FLUSH };
+	const struct of_device_id *match = of_match_node(apple_nvme_of_match, &node);
+	struct apple_nvme *anv;
+
+	KUNIT_ASSERT_NOT_NULL(test, match);
+	KUNIT_ASSERT_PTR_EQ(test, match->data, &apple_nvme_t8103_hw);
+	anv = apple_nvme_test_anv(test, match->data);
+	KUNIT_EXPECT_EQ(test, anv->hw->quirks & NVME_QUIRK_NO_APST, 0UL);
+	KUNIT_EXPECT_FALSE(test, anv->hw->needs_ioq_registers);
+	KUNIT_EXPECT_FALSE(test, anv->hw->warm_sleep);
+	anv->sleep_registered = true;
+	KUNIT_EXPECT_FALSE(test, apple_nvme_s2idle_power_off_wanted(anv));
+	KUNIT_EXPECT_FALSE(test, apple_nvme_delayed_flush(anv, NULL, &flush));
+}
+
 static struct kunit_case apple_nvme_test_cases[] = {
+	KUNIT_CASE(apple_nvme_test_crash_reset_gate),
 	KUNIT_CASE(apple_nvme_test_dma_rollback_failure),
 	KUNIT_CASE(apple_nvme_test_dma_setup_retry),
 	KUNIT_CASE(apple_nvme_test_dma_revoke_retry),
+	KUNIT_CASE(apple_nvme_test_bad_cid),
+	KUNIT_CASE(apple_nvme_test_duplicate_in_batch),
+	KUNIT_CASE(apple_nvme_test_ans2_power_policy),
 	KUNIT_CASE(apple_nvme_test_sleep_refusal),
 	KUNIT_CASE(apple_nvme_test_sleep_late_cqe),
 	KUNIT_CASE(apple_nvme_test_inval_status),

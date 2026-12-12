@@ -1404,25 +1404,22 @@ static inline void apple_nvme_handle_cqe(struct apple_nvme_queue *q,
 	struct nvme_completion *cqe = &q->cqes[idx];
 	__u16 command_id = READ_ONCE(cqe->command_id);
 	struct apple_nvme_iod *iod;
-	bool inval_failed = false;
 	struct request *req;
 
-	if (anv->hw->has_lsq_nvmmu)
-		inval_failed = apple_nvmmu_inval(q, command_id);
-
+	/* Admin and I/O share the NVMMU. Validate ownership before invalidating. */
 	req = nvme_find_rq(apple_nvme_queue_tagset(anv, q), command_id);
 	if (unlikely(!req)) {
 		dev_warn(anv->dev, "invalid id %d completed", command_id);
 		return;
 	}
 
-	apple_nvme_account_irq_done(anv, req);
-
 	iod = blk_mq_rq_to_pdu(req);
-	/* Another completion for a request already held changes nothing. */
-	if (unlikely(iod->tcb_stale))
+	/* ANS skips CID generations. A batch may still hold the first completion. */
+	if (unlikely(blk_mq_rq_state(req) != MQ_RQ_IN_FLIGHT || iod->tcb_stale))
 		return;
-	if (unlikely(inval_failed)) {
+
+	apple_nvme_account_irq_done(anv, req);
+	if (anv->hw->has_lsq_nvmmu && unlikely(apple_nvmmu_inval(q, req->tag))) {
 		/*
 		 * The TCB may still authorize DMA to this request's buffers:
 		 * leave the request in flight, with its mappings and tag, and

@@ -80,6 +80,25 @@ impl DtNode {
         unsafe { bindings::of_device_is_available(self.0) }
     }
 
+    fn property_bytes(&self, name: &CStr) -> Option<&[u8]> {
+        let mut len = 0;
+        // SAFETY: The node is live, name is NUL-terminated and len is writable.
+        let prop = unsafe { bindings::of_find_property(self.0, name.as_char_ptr(), &mut len) };
+        if prop.is_null() {
+            return None;
+        }
+        // SAFETY: OF retains replaced and removed properties on the node's
+        // deadprops list. Read only the stable value pointer, since OF can
+        // still change the property's next pointer.
+        let value = unsafe { (*prop).value };
+        if value.is_null() || len <= 0 {
+            return Some(&[]);
+        }
+        // SAFETY: The property owns len immutable bytes and self holds the
+        // node reference for the lifetime of the returned slice.
+        Some(unsafe { core::slice::from_raw_parts(value.cast(), len as usize) })
+    }
+
     pub(crate) fn has_property(&self, name: &CStr) -> bool {
         // SAFETY: `self.0` is a valid node per the type invariant; a NULL
         // length pointer is accepted.
@@ -200,6 +219,35 @@ pub(crate) fn preboot_uuid() -> Option<[u8; 16]> {
     Some(uuid.b)
 }
 
+/// OF properties contain big-endian cells. Reject partial and trailing cells.
+fn dart_cells<const N: usize>(raw: Option<&[u8]>) -> Result<[u32; N]> {
+    let (words, tail) = raw.ok_or(EINVAL)?.as_chunks::<4>();
+    let words: &[[u8; 4]; N] = words.try_into().map_err(|_| EINVAL)?;
+    if !tail.is_empty() {
+        return Err(EINVAL);
+    }
+    Ok(words.map(u32::from_be_bytes))
+}
+
+/// Keep all mutations behind the same preflight. Only legacy windows
+/// permit missing properties to be filled in before the DART probes.
+fn with_dart_window(
+    window: &crate::profile::DartWindow,
+    active: bool,
+    range: Option<&[u8]>,
+    offset: Option<&[u8]>,
+    apply: impl FnOnce(bool, bool) -> Result,
+) -> Result {
+    if window.dart_range_required {
+        window.validate(dart_cells(range)?, dart_cells(offset)?)?;
+        // A live provider may have probed with different properties.
+        if active {
+            return Err(EBUSY);
+        }
+    }
+    apply(range.is_none(), offset.is_none())
+}
+
 /// Enables the SEP and its DART for a warm attach, on boards whose device
 /// tree describes a usable enclave.
 ///
@@ -238,9 +286,25 @@ pub(crate) fn enable_sep_and_dart(window: &crate::profile::DartWindow) -> Result
     })?;
 
     let dart_available = dart.is_available();
-    let need_offset = !dart.has_property(DMA_OFFSET_PROP);
-    let need_range = !dart.has_property(DMA_RANGE_PROP);
+    with_dart_window(
+        window,
+        dart_available,
+        dart.property_bytes(DMA_RANGE_PROP),
+        dart.property_bytes(DMA_OFFSET_PROP),
+        |need_range, need_offset| {
+            enable_nodes(&sep, &dart, window, dart_available, need_range, need_offset)
+        },
+    )
+}
 
+fn enable_nodes(
+    sep: &DtNode,
+    dart: &DtNode,
+    window: &crate::profile::DartWindow,
+    dart_available: bool,
+    need_range: bool,
+    need_offset: bool,
+) -> Result {
     pr_info!(
         "apple_sep: SEP DART state: enabled={}, apple,dma-offset present={}, apple,dma-range present={}\n",
         dart_available,
@@ -260,15 +324,15 @@ pub(crate) fn enable_sep_and_dart(window: &crate::profile::DartWindow) -> Result
             let mut queued = false;
             // Properties before status: the DART probes inside of_changeset_apply().
             if need_offset {
-                queue_u32_array(cs, &dart, DMA_OFFSET_PROP, &window.offset)?;
+                queue_u32_array(cs, dart, DMA_OFFSET_PROP, &window.offset)?;
                 queued = true;
             }
             if need_range {
-                queue_u32_array(cs, &dart, DMA_RANGE_PROP, &window.range)?;
+                queue_u32_array(cs, dart, DMA_RANGE_PROP, &window.range)?;
                 queued = true;
             }
             if !dart_available {
-                queue_status_okay(cs, &dart)?;
+                queue_status_okay(cs, dart)?;
                 queued = true;
             }
             Ok(queued)
@@ -285,7 +349,7 @@ pub(crate) fn enable_sep_and_dart(window: &crate::profile::DartWindow) -> Result
         pr_info!("apple_sep: SEP node already enabled\n");
     } else {
         with_changeset(|cs| {
-            queue_status_okay(cs, &sep)?;
+            queue_status_okay(cs, sep)?;
             Ok(true)
         })?;
         pr_info!("apple_sep: SEP node enabled; platform device should now exist\n");
@@ -626,6 +690,73 @@ pub(crate) fn reserved_region(dev: &kernel::device::Device, name: &CStr) -> Resu
 #[::kernel::macros::kunit_tests(apple_sep_dt)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn j516c_refuses_bad_dart_before_changesets() -> Result {
+        let window = crate::profile::j516c_window(b"apple,j516c\0apple,t6031\0", true)?;
+        let range =
+            |base: u64, size: u64| ((u128::from(base) << 64) | u128::from(size)).to_be_bytes();
+        let base = 0x100_0000_4000;
+        let size = 0x3ff0_0000;
+        let exact = range(base, size);
+        let zero = [0; 8];
+        let valid = Some(&exact[..]);
+        let offset = Some(&zero[..]);
+        let alias = (1u64 << 40).to_be_bytes();
+        let wrapping = range(u64::MAX - 0x3fff, size);
+        let mut changesets = 0;
+        for (r, o, active, error) in [
+            (None, offset, false, EINVAL),
+            (valid, None, false, EINVAL),
+            (Some(&exact[..12]), offset, false, EINVAL),
+            (Some(&[0; 20][..]), offset, false, EINVAL),
+            (valid, Some(&zero[..4]), false, EINVAL),
+            (valid, Some(&[0; 9][..]), false, EINVAL),
+            (valid, Some(&[0; 12][..]), false, EINVAL),
+            (valid, Some(&1u64.to_be_bytes()[..]), false, EINVAL),
+            (valid, Some(&alias[..]), false, EINVAL),
+            (
+                Some(&range(0, 1 << 32)[..]),
+                Some(&alias[..]),
+                false,
+                EINVAL,
+            ),
+            (Some(&range(base, 0xffff_0000)[..]), offset, false, ERANGE),
+            (Some(&range(0x4000, size)[..]), offset, false, ERANGE),
+            (Some(&range(base + 0x4000, size)[..]), offset, false, ERANGE),
+            (Some(&range(base, size - 0x4000)[..]), offset, false, ERANGE),
+            (Some(&range(base + 1, size)[..]), offset, false, EINVAL),
+            (Some(&range(base, size - 1)[..]), offset, false, EINVAL),
+            (Some(&range(base, 0)[..]), offset, false, EINVAL),
+            (Some(&wrapping[..]), offset, false, ERANGE),
+            (valid, offset, true, EBUSY),
+        ] {
+            let result = with_dart_window(window, active, r, o, |_, _| {
+                changesets += 1;
+                Ok(())
+            });
+            assert_eq!(result, Err(error));
+        }
+        assert_eq!(changesets, 0);
+        with_dart_window(window, false, valid, offset, |need_range, need_offset| {
+            assert!(!need_range && !need_offset);
+            changesets += 1;
+            Ok(())
+        })?;
+        assert_eq!(changesets, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_dart_defaults_still_cover_missing_properties() -> Result {
+        for profile in [&crate::profile::T6030, &crate::profile::T8112] {
+            with_dart_window(profile.dart_window, false, None, None, |range, offset| {
+                assert!(range && offset);
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
 
     #[test]
     fn j700_disabled_controller_marks_sensor_absent() {

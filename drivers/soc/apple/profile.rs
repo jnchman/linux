@@ -132,13 +132,14 @@ pub(crate) enum KeyStore {
     Variant5,
 }
 
-/// The SEP DART DMA window a warm-attach profile programs when the device
-/// tree does not describe it, as `apple,dma-offset` and `apple,dma-range`
-/// cells.
+/// The SEP DART DMA window as `apple,dma-offset` and `apple,dma-range` cells.
+/// Legacy windows supply defaults. A required window is an exact constraint
+/// on the provider and must never be synthesized by the changeset.
 pub(crate) struct DartWindow {
     pub(crate) name: &'static str,
     pub(crate) offset: [u32; 2],
     pub(crate) range: [u32; 4],
+    pub(crate) dart_range_required: bool,
 }
 
 /// IOVAs 0..4 GiB, offset by BIT(40): `[0x100, 0]`. `[0x1, 0]` would be
@@ -147,6 +148,7 @@ const DART_HIGH_ALIAS: DartWindow = DartWindow {
     name: "offset BIT(40), range 0..4 GiB",
     offset: [0x100, 0x0],
     range: [0, 0, 1, 0],
+    dart_range_required: false,
 };
 
 /// The T8112 SEP DART has a 32-bit input aperture, 0x4000 + 0xffff0000, and
@@ -155,7 +157,72 @@ const DART_T8112: DartWindow = DartWindow {
     name: "no offset, range 0x4000..4 GiB",
     offset: [0x0, 0x0],
     range: [0x0, 0x4000, 0x0, 0xffff_0000],
+    dart_range_required: false,
 };
+
+/// The J516C ADT gives a 16 KiB granule and a smaller vm-size than T6030.
+/// This describes only the aperture. No attach, store or sensor profile has
+/// been qualified, in particular the second SEP register window is unresolved.
+const DART_J516C: DartWindow = DartWindow {
+    name: "J516C SEP",
+    offset: [0, 0],
+    range: [0x100, 0x4000, 0, 0x3ff0_0000],
+    dart_range_required: true,
+};
+
+/// A validation request cannot yield a live `PlatformProfile`. The only
+/// optional suffix is the generic platform fallback in the board DTS.
+pub(crate) fn j516c_window(root: &[u8], opt_in: bool) -> Result<&'static DartWindow> {
+    if !opt_in
+        || !matches!(
+            root,
+            b"apple,j516c\0apple,t6031\0" | b"apple,j516c\0apple,t6031\0apple,arm-platform\0"
+        )
+    {
+        return Err(ENODEV);
+    }
+    Ok(&DART_J516C)
+}
+
+pub(crate) struct DartAperture {
+    start: u64,
+    end: u64,
+}
+
+impl DartAperture {
+    const GRANULE: u64 = 0x4000;
+
+    /// Require the entire page-rounded mapping to fit the exclusive end.
+    pub(crate) fn check_mapping(&self, iova: u64, len: u64) -> Result {
+        let end = iova.checked_add(len).ok_or(ERANGE)?;
+        if iova < self.start || end > self.end {
+            return Err(ERANGE);
+        }
+        if len == 0 || (iova | len) & (Self::GRANULE - 1) != 0 {
+            return Err(EINVAL);
+        }
+        Ok(())
+    }
+}
+
+impl DartWindow {
+    pub(crate) fn validate(&self, range: [u32; 4], offset: [u32; 2]) -> Result<DartAperture> {
+        if offset != self.offset {
+            return Err(EINVAL);
+        }
+        let [hi, lo, size_hi, size_lo] = range;
+        let start = (u64::from(hi) << 32) | u64::from(lo);
+        let size = (u64::from(size_hi) << 32) | u64::from(size_lo);
+        let end = start.checked_add(size).ok_or(ERANGE)?;
+        if size == 0 || (start | size) & (DartAperture::GRANULE - 1) != 0 {
+            return Err(EINVAL);
+        }
+        if range != self.range {
+            return Err(ERANGE);
+        }
+        Ok(DartAperture { start, end })
+    }
+}
 
 pub(crate) struct PlatformProfile {
     pub(crate) name: &'static str,
@@ -168,9 +235,6 @@ pub(crate) struct PlatformProfile {
     pub(crate) bootstrap: Bootstrap,
     pub(crate) identity: IdentitySource,
     pub(crate) sensor: SensorProfile,
-    /// Require a static `apple,dma-range` on the SEP DART. The T6020 SEP only
-    /// accepts IOVAs below 4 GiB; T8103 works with the stock DART aperture.
-    pub(crate) dart_range_required: bool,
     /// Whether the SEP DART IOVA window needs a DMA mask wider than 32 bits.
     pub(crate) wide_dma_mask: bool,
     /// The SEP DART DMA window programmed on warm attach (see [`DartWindow`]).
@@ -229,7 +293,6 @@ pub(crate) const T8103: PlatformProfile = PlatformProfile {
         expected_id: 0x3352,
         capture_qualified: false,
     },
-    dart_range_required: false,
     wide_dma_mask: false,
     dart_window: &DART_HIGH_ALIAS,
     firmware_region: c"sepfw",
@@ -273,7 +336,6 @@ pub(crate) const T6000: PlatformProfile = PlatformProfile {
         expected_id: 0x3352,
         capture_qualified: false,
     },
-    dart_range_required: false,
     wide_dma_mask: false,
     dart_window: &DART_HIGH_ALIAS,
     firmware_region: c"sepfw",
@@ -310,7 +372,6 @@ pub(crate) const T6020: PlatformProfile = PlatformProfile {
         expected_id: 0x3352,
         capture_qualified: false,
     },
-    dart_range_required: true,
     wide_dma_mask: false,
     dart_window: &DART_HIGH_ALIAS,
     firmware_region: c"sepfw",
@@ -370,7 +431,6 @@ pub(crate) const T8140: PlatformProfile = PlatformProfile {
         expected_id: 0x3356,
         capture_qualified: false,
     },
-    dart_range_required: true,
     wide_dma_mask: true,
     dart_window: &DART_HIGH_ALIAS,
     firmware_region: c"sepfw",
@@ -413,7 +473,6 @@ pub(crate) const T8112: PlatformProfile = PlatformProfile {
         expected_id: 0x3352,
         capture_qualified: false,
     },
-    dart_range_required: true,
     wide_dma_mask: false,
     dart_window: &DART_T8112,
     firmware_region: c"sepfw",
@@ -756,7 +815,12 @@ pub(crate) fn detect() -> Result<&'static PlatformProfile> {
     if crate::dt::sep_node().is_none() {
         return Err(ENODEV);
     }
-    select(&machine_has, &t6020_profile, &crate::dt::has_r3_sensor)
+    // Classify one snapshot. A failed lookup must not hide a conflicting
+    // compatible and let a later lookup select a different SoC.
+    let root = of::root().ok_or(ENODEV)?;
+    let list = root.get_property::<KVec<u8>>(c"compatible")?;
+    let has = |c: &[u8]| list.split(|&b| b == 0).any(|entry| entry == c);
+    select(&has, &t6020_profile, &crate::dt::has_r3_sensor)
 }
 
 /// The profile for a machine whose root `compatible` list `has` answers for,
@@ -767,6 +831,11 @@ fn select(
     t6020: &dyn Fn() -> &'static PlatformProfile,
     r3_sensor: &dyn Fn() -> bool,
 ) -> Result<&'static PlatformProfile> {
+    // These SEP windows are not interchangeable with T6030. Even a mixed
+    // root must stop here, before warm activation or a static node's probe.
+    if has(b"apple,t6031") || has(b"apple,t6034") || has(b"apple,j516c") || has(b"apple,j514c") {
+        return Err(ENODEV);
+    }
     if has(b"apple,t8103") {
         return Ok(&T8103);
     }
@@ -1000,6 +1069,45 @@ mod tests {
         assert_eq!(picked(&[b"apple,t6002"]), None);
     }
 
+    #[test]
+    fn j516c_validation_requires_exact_root_and_opt_in() {
+        let pair = b"apple,j516c\0apple,t6031\0";
+        assert!(j516c_window(pair, true).is_ok());
+        assert!(j516c_window(b"apple,j516c\0apple,t6031\0apple,arm-platform\0", true).is_ok());
+        assert_eq!(j516c_window(pair, false).err(), Some(ENODEV));
+        let invalid: &[&[u8]] = &[
+            b"apple,t6031\0",
+            b"apple,j516c\0",
+            b"apple,j514c\0apple,t6031\0",
+            b"apple,j516c\0apple,t6034\0",
+            b"apple,t6031\0apple,j516c\0",
+            b"apple,j516c\0apple,t6031",
+            b"apple,j516c\0apple,t6031\0apple,t6030\0",
+            b"apple,j516c\0apple,t6031\0apple,j514c\0",
+        ];
+        for root in invalid {
+            assert_eq!(j516c_window(root, true).err(), Some(ENODEV));
+        }
+    }
+
+    #[test]
+    fn j516c_never_falls_through_to_a_live_profile() {
+        let roots: &[&[&[u8]]] = &[
+            &[b"apple,j516c", b"apple,t6031"],
+            &[b"apple,t6031"],
+            &[b"apple,j514c", b"apple,t6031"],
+            &[b"apple,j516c", b"apple,t6034"],
+            &[b"apple,j516c", b"apple,t6031", b"apple,t6030"],
+            &[b"apple,t8112", b"apple,t6031"],
+            &[b"apple,j514c", b"apple,t6030"],
+            &[b"apple,j516c", b"apple,t6030"],
+            &[b"apple,t6034", b"apple,t6030"],
+        ];
+        for root in roots {
+            assert_eq!(picked(root), None);
+        }
+    }
+
     /// SoCs without a profile are still refused, whatever the board.
     #[test]
     fn unprofiled_socs_are_refused() {
@@ -1112,6 +1220,35 @@ mod dart_window_tests {
         let start = (u64::from(window.range[0]) << 32) | u64::from(window.range[1]);
         let size = (u64::from(window.range[2]) << 32) | u64::from(window.range[3]);
         (start, start + size)
+    }
+
+    #[test]
+    fn j516c_aperture_and_mappings() -> Result {
+        let window = j516c_window(b"apple,j516c\0apple,t6031\0", true)?;
+        assert!(window.dart_range_required);
+        let aperture = window.validate([0x100, 0x4000, 0, 0x3ff0_0000], [0, 0])?;
+        assert_eq!(aperture.start, 0x100_0000_4000);
+        assert_eq!(aperture.end, 0x100_3ff0_4000);
+        assert_eq!(aperture.end - 1, 0x100_3ff0_3fff);
+        let page = 0x4000;
+        let last = aperture.end - page;
+        assert_eq!((aperture.end - aperture.start) / page, 65_472);
+        for (start, size, result) in [
+            (aperture.start, page, Ok(())),
+            (last, page, Ok(())),
+            (aperture.start, 0x3ff0_0000, Ok(())),
+            (aperture.start - page, page, Err(ERANGE)),
+            (aperture.end, page, Err(ERANGE)),
+            (last, page + 1, Err(ERANGE)),
+            (last, 2 * page, Err(ERANGE)),
+            (u64::MAX - page + 1, 2 * page, Err(ERANGE)),
+            (aperture.start, 0, Err(EINVAL)),
+            (aperture.start + 1, page, Err(EINVAL)),
+            (aperture.start, 0x1000, Err(EINVAL)),
+        ] {
+            assert_eq!(aperture.check_mapping(start, size), result);
+        }
+        Ok(())
     }
 
     #[test]

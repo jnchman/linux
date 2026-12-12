@@ -9,6 +9,25 @@
 		#thermal-sensor-cells = <1>;
 		apple,soc-die-keys = "Te05", "Tg0f", "Tp01";
 
+		apple,soc-die-passive-millicelsius = <100000>;
+		apple,soc-die-hot-millicelsius = <110000>;
+
+		fan-F0Ac {
+			apple,key-id = "F0Ac";
+			apple,fan-minimum = "F0Mn";
+			apple,fan-maximum = "F0Mx";
+			apple,fan-target = "F0Tg";
+			apple,fan-mode = "F0Md";
+		};
+
+		fan-F1Ac {
+			apple,key-id = "F1Ac";
+			apple,fan-minimum = "F1Mn";
+			apple,fan-maximum = "F1Mx";
+			apple,fan-target = "F1Tg";
+			apple,fan-mode = "F1Md";
+		};
+
 		/* OF prepends overlay children, so list the last channel first. */
 		die-group-duplicate {
 			label = "Pair";
@@ -85,6 +104,30 @@
 		power-PSTR {
 			apple,key-id = "PSTR";
 			label = "System";
+		};
+	};
+
+	thermal-zones {
+		smc-test-thermal {
+			thermal-sensors = <&smc_test 1000>;
+			/* Keep all SMC reads on the KUnit task. */
+			polling-delay = <0>;
+			polling-delay-passive = <0>;
+
+			trips {
+				/* Overlay children are prepended. */
+				hot {
+					temperature = <110000>;
+					hysteresis = <0>;
+					type = "hot";
+				};
+
+				passive {
+					temperature = <100000>;
+					hysteresis = <0>;
+					type = "passive";
+				};
+			};
 		};
 	};
 };

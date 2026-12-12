@@ -186,6 +186,9 @@ struct macsmc_hwmon {
 	/* Reporting channels follow all physical temperature channels. */
 	struct macsmc_hwmon_die_group *groups;
 	unsigned int group_count;
+	/* All listed keys, independent of the reporting groups that resolved. */
+	struct macsmc_hwmon_die_group *die_group;
+	bool static_die_groups;
 	struct macsmc_hwmon_sensors volt;
 	struct macsmc_hwmon_sensors curr;
 	struct macsmc_hwmon_sensors power;
@@ -1260,6 +1263,45 @@ static void macsmc_hwmon_fans_restore_action(void *data)
 	macsmc_hwmon_fans_restore(hwmon);
 }
 
+/* Resolve explicit keys, never the order or spelling of the channel labels. */
+static bool macsmc_hwmon_resolve_group(struct macsmc_hwmon *hwmon,
+				       struct macsmc_hwmon_die_group *group,
+				       const char * const *keys, unsigned int count)
+{
+	unsigned int i, j;
+
+	if (!count || count > ARRAY_SIZE(group->members))
+		return false;
+
+	for (i = 0; i < count; i++) {
+		struct macsmc_hwmon_sensor *sensor;
+
+		if (strlen(keys[i]) != 4)
+			return false;
+		for (j = 0; j < 4; j++)
+			if (!isalnum(keys[i][j]))
+				return false;
+		/* A temperature child can also expose this key outside the die zone. */
+		for (j = 0; j < hwmon->temp.count; j++) {
+			sensor = &hwmon->temp.sensors[j];
+			if (sensor->die && sensor->macsmc_key == _SMC_KEY(keys[i]))
+				break;
+		}
+		if (j == hwmon->temp.count || !(sensor->info.flags & APPLE_SMC_READABLE) ||
+		    (sensor->info.flags & APPLE_SMC_FUNCTION) ||
+		    sensor->info.type_code != __SMC_KEY('f', 'l', 't', ' ') ||
+		    sensor->info.size != sizeof(u32))
+			return false;
+		for (j = 0; j < i; j++)
+			if (group->members[j] == sensor)
+				return false;
+		group->members[i] = sensor;
+	}
+
+	group->count = count;
+	return true;
+}
+
 /*
  * A partial maximum can hide the hottest member. Require every sample,
  * including on the first read, without changing the thermal zone's history.
@@ -2016,8 +2058,8 @@ static void macsmc_hwmon_populate_fan_configs(u32 *configs, const struct macsmc_
 #define MACSMC_SOC_DIE_ZONE	"macsmc_soc_die"
 /*
  * The thermal sensor ID of the SoC die zone for a device tree thermal zone, on
- * a node that discovers its temperatures and is a thermal sensor provider. It
- * must stay above every temperature channel index the hwmon core registers;
+ * a provider with static or discovered temperatures. It must stay above
+ * every temperature channel index the hwmon core registers;
  * discovered channels are not bounded at build time, so probe checks it.
  */
 #define MACSMC_SOC_DIE_SENSOR_ID	1000
@@ -2082,6 +2124,57 @@ static const struct thermal_zone_device_ops macsmc_hwmon_die_ops = {
 	.get_temp = macsmc_hwmon_die_get_temp,
 };
 
+static int macsmc_hwmon_die_group_temp(struct thermal_zone_device *tz, int *temp)
+{
+	struct macsmc_hwmon *hwmon = thermal_zone_device_priv(tz);
+	long hottest;
+	int ret;
+
+	/* Independent polling must not prime the named zone's die_seen history. */
+	guard(mutex)(&hwmon->die_lock);
+	ret = macsmc_hwmon_read_group(hwmon->smc, hwmon->die_group, &hottest);
+	if (!ret)
+		*temp = hottest;
+	return ret;
+}
+
+static const struct thermal_zone_device_ops macsmc_hwmon_die_group_ops = {
+	.get_temp = macsmc_hwmon_die_group_temp,
+};
+
+static struct thermal_zone_device *
+macsmc_hwmon_die_of_register(struct macsmc_hwmon *hwmon, const struct thermal_trip *trips,
+			     unsigned int n_trips)
+{
+	struct device *dev = hwmon->dev;
+	const char *keys[MACSMC_MAX_DIE_KEYS];
+	int count;
+
+	if (!hwmon->static_die_groups)
+		return devm_thermal_of_zone_register(dev, MACSMC_SOC_DIE_SENSOR_ID, hwmon,
+						     &macsmc_hwmon_die_ops);
+
+	/* A missing member or invalid limits must never select the legacy path. */
+	count = of_property_count_strings(dev->of_node, "apple,soc-die-keys");
+	if (!hwmon->die_limits_valid || n_trips != 2 || count <= 0 ||
+	    count > ARRAY_SIZE(keys) || count != hwmon->die_listed ||
+	    count != hwmon->die_count ||
+	    of_property_read_string_array(dev->of_node, "apple,soc-die-keys",
+					  keys, count) != count)
+		return ERR_PTR(-EINVAL);
+
+	hwmon->die_group = devm_kzalloc(dev, sizeof(*hwmon->die_group), GFP_KERNEL);
+	if (!hwmon->die_group)
+		return ERR_PTR(-ENOMEM);
+
+	if (!macsmc_hwmon_resolve_group(hwmon, hwmon->die_group, keys, count))
+		return ERR_PTR(-EINVAL);
+
+	return devm_thermal_of_zone_register_fixed_trips(dev, MACSMC_SOC_DIE_SENSOR_ID, hwmon,
+							 &macsmc_hwmon_die_group_ops,
+							 trips, n_trips);
+}
+
 static void macsmc_hwmon_die_unregister(void *data)
 {
 	thermal_zone_device_unregister(data);
@@ -2112,27 +2205,6 @@ static int macsmc_hwmon_die_register(struct macsmc_hwmon *hwmon)
 					 key >> 24, (key >> 16) & 0xff, (key >> 8) & 0xff, key & 0xff);
 	}
 
-	/*
-	 * A board with a device tree zone on the die sensor gets that zone, with its trips and
-	 * cooling maps. Its lifetime is managed by the OF helper. The named zone below
-	 * is registered either way: the GPU drivers' governors look it up by its name.
-	 */
-	if (of_property_present(hwmon->dev->of_node, "#thermal-sensor-cells") &&
-	    hwmon->temp.count >= MACSMC_SOC_DIE_SENSOR_ID) {
-		dev_warn(hwmon->dev, "%u temperature channels reach the SoC die sensor ID %u\n",
-			 hwmon->temp.count, MACSMC_SOC_DIE_SENSOR_ID);
-	} else if (of_property_present(hwmon->dev->of_node, "#thermal-sensor-cells")) {
-		tz = devm_thermal_of_zone_register(hwmon->dev, MACSMC_SOC_DIE_SENSOR_ID, hwmon,
-						   &macsmc_hwmon_die_ops);
-		if (!IS_ERR(tz))
-			dev_info(hwmon->dev, "SoC die zone %s (device tree): hottest of%s (%u of %u keys)\n",
-				 thermal_zone_device_type(tz), keys, hwmon->die_count,
-				 hwmon->die_listed);
-		else if (PTR_ERR(tz) != -ENODEV)
-			dev_warn(hwmon->dev,
-				 "cannot register the device tree SoC die zone (%pe)\n", tz);
-	}
-
 	if (hwmon->fan_assist_valid)
 		trips[n_trips++] = (struct thermal_trip) {
 			.temperature = hwmon->fan_assist.trigger_mc,
@@ -2155,6 +2227,26 @@ static int macsmc_hwmon_die_register(struct macsmc_hwmon *hwmon)
 			.temperature = hwmon->die_hot_mc,
 			.type = THERMAL_TRIP_HOT,
 		};
+	}
+
+	/*
+	 * A board with a device tree zone on the die sensor gets that zone, with its trips and
+	 * cooling maps. Its lifetime is managed by the OF helper. The named zone below
+	 * is registered either way: the GPU drivers' governors look it up by its name.
+	 */
+	if (of_property_present(hwmon->dev->of_node, "#thermal-sensor-cells") &&
+	    hwmon->temp.count >= MACSMC_SOC_DIE_SENSOR_ID) {
+		dev_warn(hwmon->dev, "%u temperature channels reach the SoC die sensor ID %u\n",
+			 hwmon->temp.count, MACSMC_SOC_DIE_SENSOR_ID);
+	} else if (of_property_present(hwmon->dev->of_node, "#thermal-sensor-cells")) {
+		tz = macsmc_hwmon_die_of_register(hwmon, trips, n_trips);
+		if (!IS_ERR(tz))
+			dev_info(hwmon->dev, "SoC die zone %s (device tree): hottest of%s (%u of %u keys)\n",
+				 thermal_zone_device_type(tz), keys, hwmon->die_count,
+				 hwmon->die_listed);
+		else if (hwmon->static_die_groups || PTR_ERR(tz) != -ENODEV)
+			dev_warn(hwmon->dev,
+				 "cannot register the device tree SoC die zone (%pe)\n", tz);
 	}
 
 	if (n_trips)
@@ -2457,14 +2549,13 @@ static const struct hwmon_channel_info *const macsmc_chip_channel_info =
 static const struct hwmon_channel_info *const macsmc_chip_channel_info_no_tz =
 	HWMON_CHANNEL_INFO(chip, 0);
 
-/* Resolve explicit keys, never the order or spelling of the channel labels. */
 static bool macsmc_hwmon_init_group(struct macsmc_hwmon *hwmon, const char *label,
 				    const char * const *keys, unsigned int count)
 {
 	struct macsmc_hwmon_die_group *group = &hwmon->groups[hwmon->group_count];
-	unsigned int i, j;
+	unsigned int i;
 
-	if (!count || count > ARRAY_SIZE(group->members) || !*label || isspace(*label) ||
+	if (!*label || isspace(*label) ||
 	    strlen(label) + sizeof(" max") > sizeof(group->label))
 		return false;
 	for (i = 0; label[i]; i++)
@@ -2475,32 +2566,9 @@ static bool macsmc_hwmon_init_group(struct macsmc_hwmon *hwmon, const char *labe
 		if (!strcmp(group->label, hwmon->groups[i].label))
 			return false;
 
-	for (i = 0; i < count; i++) {
-		struct macsmc_hwmon_sensor *sensor;
+	if (!macsmc_hwmon_resolve_group(hwmon, group, keys, count))
+		return false;
 
-		if (strlen(keys[i]) != 4)
-			return false;
-		for (j = 0; j < 4; j++)
-			if (!isalnum(keys[i][j]))
-				return false;
-		/* A temperature child can also expose this key outside the die zone. */
-		for (j = 0; j < hwmon->temp.count; j++) {
-			sensor = &hwmon->temp.sensors[j];
-			if (sensor->die && sensor->macsmc_key == _SMC_KEY(keys[i]))
-				break;
-		}
-		if (j == hwmon->temp.count || !(sensor->info.flags & APPLE_SMC_READABLE) ||
-		    (sensor->info.flags & APPLE_SMC_FUNCTION) ||
-		    sensor->info.type_code != __SMC_KEY('f', 'l', 't', ' ') ||
-		    sensor->info.size != sizeof(u32))
-			return false;
-		for (j = 0; j < i; j++)
-			if (group->members[j] == sensor)
-				return false;
-		group->members[i] = sensor;
-	}
-
-	group->count = count;
 	hwmon->group_count++;
 	return true;
 }
@@ -2514,6 +2582,8 @@ static void macsmc_hwmon_parse_groups(struct macsmc_hwmon *hwmon)
 
 	for_each_child_of_node_with_prefix(np, child, "die-group-")
 		groups++;
+	hwmon->static_die_groups = groups &&
+		!of_property_read_bool(np, "apple,discover-temperatures");
 	if (!groups || !hwmon->die_count)
 		return;
 #if IS_ENABLED(CONFIG_THERMAL)

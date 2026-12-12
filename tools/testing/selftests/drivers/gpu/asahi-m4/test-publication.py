@@ -1049,7 +1049,13 @@ mod fence {
 #[derive(Copy,Clone)]struct Order{engine:usize,sequence:u64,wait_through:[Option<u64>;2]}
 struct QueueBehindJob{id:u32,vm:Arc<Vm>,queue:Arc<Queue>,progress:Progress,commands:Vec<Command>,order:Order,extra_orders:Vec<Order>,dependency:Result,resources:Resources,fw_waits:Vec<fence::FwWait>}
 impl QueueBehindJob{
-    fn check_command_dependencies(&self,_index:u32)->Result{self.dependency}
+    __RENDER_DEPENDENCIES_RETIRED__
+    fn check_command_dependencies(&self,index:u32)->Result{
+        self.dependency?;
+        let order=self.command_order(index).ok_or(EIO)?;
+        if !self.render_dependencies_retired(&order) {return Err(EAGAIN);}
+        Ok(())
+    }
     fn command_order(&self,index:u32)->Option<Order>{
         if !self.extra_orders.is_empty() {
             self.extra_orders.get(index as usize).copied()
@@ -1349,7 +1355,13 @@ mod queue_behind_scope {
             pools:QueueBehindPools{exhausted:false,can_pipeline:true,block_pipeline_vm:None},
         };
         assert!(!pr.can_queue_behind(&mk(2,q1.clone(),true,Some(1),None)));
-        assert!(pr.can_queue_behind(&mk(2,q1.clone(),false,Some(1),None)));
+        // NO_QUERY_ACCESS does not remove a render data dependency.
+        let copy=mk(2,q1.clone(),false,Some(1),None);
+        assert!(!pr.can_queue_behind(&copy));
+        pr.graph.render.fw_stamp[1].val.set(0x200);
+        assert!(!pr.can_queue_behind(&copy));
+        q1.completed[command::RENDER].store(1,Ordering::Release);
+        assert!(pr.can_queue_behind(&copy));
         assert!(pr.can_queue_behind(&mk(2,q1.clone(),true,None,None)));
     }
     #[test]fn render_queues_behind_same_vm_and_coexists_with_compute_while_blocking_initbm(){
@@ -2651,8 +2663,12 @@ mod queue_behind_scope {
         // Cross-queue render wait resolves q1's FS stamp 0x200.
         assert_eq!(host.wait_stamp_for(&c2_wait_q1,command::RENDER,None),Ok(Some(WaitTarget{stamp:0x200,initbm:false,pair:0})));
         // query_access compute waiting via fw_waits on a timestamped q1 flight must wait to retire;
-        // non-query compute queues directly behind q1 in firmware.
+        // even a non-query dispatch must wait for its render prefix.
         assert!(!host.can_queue_behind(&c2_query_wait_q1));
+        assert!(!host.can_queue_behind(&c2_wait_q1));
+        host.graph.render.fw_stamp[1].val.set(0x200);
+        assert!(!host.can_queue_behind(&c2_wait_q1));
+        q1.completed[command::RENDER].store(1,Ordering::Release);
         assert!(host.can_queue_behind(&c2_wait_q1));
         // Once q1 retires, fw_waits resolves to no barriers.
         q1.completed[command::COMPUTE].store(1,Ordering::Release);
@@ -3850,6 +3866,11 @@ for token, declaration in {
     if token in ('__RENDER_PAIR_FOR__', '__RENDER_HANDOFF_PAIR__'):
         text = re.sub(r'(?<![:\w])sizes::', 'crate::hw::sizes::', text)
     harness = harness.replace(token, text.replace("super::command::", "crate::command::").replace("super::recovery::", "crate::recovery::").replace("super::hw::", "crate::hw::").replace("super::resources::", "crate::resources::").replace("super::queue::QueueState", "crate::Queue").replace("super::vm::VmState", "crate::Vm").replace("super::fence::", "crate::fence::"))
+harness = harness.replace(
+    '__RENDER_DEPENDENCIES_RETIRED__',
+    item_in(job_src, 'fn render_dependencies_retired(')
+    .replace('super::command::', 'crate::command::').replace('&QueueState', '&Queue'),
+)
 unit = output / 'publication.rs'
 unit.write_text(harness)
 log = ''

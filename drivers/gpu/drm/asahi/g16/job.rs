@@ -480,6 +480,25 @@ impl Job {
         true
     }
 
+    /// An FS service stamp can release a CDM barrier before the render output is
+    /// visible. Require a full receipt for just the requested render prefix, even
+    /// for NO_QUERY_ACCESS copies and waits converted from another queue's fence.
+    fn render_dependencies_retired(&self, order: &Order) -> bool {
+        use super::command::{COMPUTE, RENDER};
+
+        if order.engine != COMPUTE {
+            return true;
+        }
+        let retired = |queue: &QueueState, prefix: Option<u64>| {
+            prefix.is_none_or(|last| queue.completed[RENDER].load(Ordering::Acquire) >= last)
+        };
+        retired(&self.queue, order.wait_through[RENDER])
+            && self
+                .fw_waits
+                .iter()
+                .all(|wait| retired(&wait.queue, wait.last_ordinal[RENDER]))
+    }
+
     /// Checks the retained dependency set for each command immediately before publication.
     /// Never waits or signals fences under the device lock. The scheduler and start() have
     /// already waited; a pending fence asks the engine to defer rather than publish early.
@@ -520,7 +539,7 @@ impl Job {
             .published
             .each_ref()
             .map(|value| value.load(Ordering::Acquire));
-        if !order.ready(completed, published) {
+        if !order.ready(completed, published) || !self.render_dependencies_retired(order) {
             return Err(EAGAIN);
         }
         Ok(())

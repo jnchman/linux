@@ -604,6 +604,27 @@ fn submit_locked_retires_inline_on_reached_stamp_without_full_housekeeping() {
 }
 
 #[test]
+fn reached_fs_stamp_keeps_owner_until_the_receipt_arrives() {
+    CLOCK.with(|c| c.set(100_000));
+    let shared=Shared::new();
+    let mut fw=Firmware::new();
+    fw.engine.flights.push(Flight{computes:0,compute_pipe:0,renders:1,
+        target:0,fs_target:0x100,render_pair:0});
+    fw.engine.fs_target[0]=0x100;
+    fw.graph.render[0].user_stamp[1].set(0x100);
+    let mut done=vec![];
+    for id in [2,3] {
+        assert!(fw.oldest_stamp_reached());
+        shared.submit_locked(&mut fw,Arc::new(Job{id}),&mut done).unwrap();
+        assert!(done.is_empty());
+        assert_eq!(fw.engine.flights.len(),1);
+    }
+    fw.retire_on_call=true;
+    shared.submit_locked(&mut fw,Arc::new(Job{id:4}),&mut done).unwrap();
+    assert_eq!(done,vec![1]);
+    assert!(fw.engine.flights.is_empty());
+}
+#[test]
 fn submit_locked_preserves_evented_when_irq_precedes_receipt() {
     CLOCK.with(|c| c.set(100_000));
     let shared = Shared::new();

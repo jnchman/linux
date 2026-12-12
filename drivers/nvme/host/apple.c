@@ -4226,6 +4226,10 @@ static int apple_nvme_suspend(struct device *dev)
 	bool do_shn = false;
 	int ret;
 
+	/* A previous restart still owns the only pre-IDLE SART snapshot. */
+	if (READ_ONCE(anv->fw_sleep_restart))
+		return -EBUSY;
+
 	if (anv->hw->m5_sleep && pm_suspend_target_state == PM_SUSPEND_MEM &&
 	    pm_suspend_via_firmware())
 		return apple_nvme_m5_prepare(anv);

@@ -1089,6 +1089,15 @@ static void apple_nvme_test_sleep_refusal(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, anv->fw_sleep_restart);
 	KUNIT_EXPECT_EQ(test, anv->sart_power, 0x1234U);
 
+	/* A second attempt must not replace the snapshot with gated registers. */
+	writel(0, anv->mmio_nvme + APPLE_ANS_SART_POWER);
+	dev_set_drvdata(anv->dev, anv);
+	ret = apple_nvme_suspend(anv->dev);
+	KUNIT_EXPECT_EQ(test, ret, -EBUSY);
+	KUNIT_EXPECT_EQ(test, anv->sart_power, 0x1234U);
+	KUNIT_EXPECT_EQ(test, s.saves, 1U);
+	KUNIT_EXPECT_EQ(test, s.idles, 1U);
+
 	anv->ctrl.state = NVME_CTRL_LIVE;
 	s.reset_failed = true;
 	KUNIT_EXPECT_EQ(test, apple_nvme_refused_sleep(anv, -ETIME), -ENETRESET);

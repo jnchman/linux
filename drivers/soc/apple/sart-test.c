@@ -963,11 +963,7 @@ static void sart_test_replay(struct kunit *test)
 	sart_test_check(test, t);
 }
 
-/*
- * A region removed after a wake, as a driver reclaiming a buffer does, is not brought back
- * by a later replay; the bootloader's entry and the regions still in use are. One removed
- * while the snapshot still waits for its wake stays in it: that wake writes it back as found.
- */
+/* Removal must survive both a pending wake and any later replay. */
 static void sart_test_replay_after_remove(struct kunit *test)
 {
 	struct sart_test *t = sart_test_new(test, test->param_value);
@@ -989,17 +985,17 @@ static void sart_test_replay_after_remove(struct kunit *test)
 	sart_test_model(t, 2, t->ver->allow, 0x812345, 0x40);
 
 	sart_test_snapshot(test, t);
-	/* Before the wake: the snapshot keeps it */
+	/* A pending snapshot must also forget the revoked entry. */
 	KUNIT_ASSERT_EQ(test, 0,
 			apple_sart_remove_allowed_region(sart, SART_TEST_PG(0x9000),
 							 SART_TEST_PG(8)));
-	KUNIT_EXPECT_EQ(test, sart->saved[3].size, (size_t)SART_TEST_PG(8));
+	KUNIT_EXPECT_EQ(test, sart->saved[3].size, (size_t)0);
 
 	sart_test_power_loss(t);
 	pm_set_resume_via_firmware();
 	KUNIT_ASSERT_EQ(test, 0, apple_sart_resume_noirq(sart->dev));
 	KUNIT_ASSERT_TRUE(test, sart->replay_valid);
-	KUNIT_ASSERT_EQ(test, 0,
+	KUNIT_EXPECT_EQ(test, -EINVAL,
 			apple_sart_remove_allowed_region(sart, SART_TEST_PG(0x9000),
 							 SART_TEST_PG(8)));
 
@@ -1198,7 +1194,169 @@ static void sart_test_replay_preserves_post_wake_add(struct kunit *test)
 }
 #endif /* CONFIG_SUSPEND */
 
+/* A valid first page does not guarantee that the final page fits. */
+static void sart_test_end_of_table(struct kunit *test)
+{
+	struct sart_test *t = sart_test_new(test, test->param_value);
+	phys_addr_t base = SART_TEST_PG(U32_MAX - 1);
+
+	KUNIT_EXPECT_EQ(test, apple_sart_add_allowed_region(&t->sart, base, 0x3000), -EINVAL);
+	KUNIT_EXPECT_EQ(test, t->sart.used_entries, 0UL);
+	sart_test_check(test, t);
+	KUNIT_ASSERT_EQ(test, apple_sart_add_allowed_region(&t->sart, base, 0x2000), 0);
+	sart_test_model(t, 0, t->ver->allow, U32_MAX - 1, 2);
+	sart_test_check(test, t);
+}
+
+/* Each grant has its own lifetime, including identical and overlapping grants. */
+static void sart_test_balanced_grants(struct kunit *test)
+{
+	struct sart_test *t = sart_test_new(test, test->param_value);
+	struct apple_sart *sart = &t->sart;
+	phys_addr_t base = SART_TEST_PG(0x4000);
+
+	KUNIT_ASSERT_EQ(test, apple_sart_add_allowed_region(sart, base, 0x4000), 0);
+	KUNIT_ASSERT_EQ(test, apple_sart_add_allowed_region(sart, base, 0x4000), 0);
+	KUNIT_ASSERT_EQ(test, apple_sart_add_allowed_region(sart, base + 0x3000, 0x2000), 0);
+	KUNIT_EXPECT_EQ(test, apple_sart_remove_allowed_region(sart, base, 0x3000), -EINVAL);
+	KUNIT_ASSERT_EQ(test, apple_sart_remove_allowed_region(sart, base, 0x4000), 0);
+	sart_test_model(t, 1, t->ver->allow, 0x4000, 4);
+	sart_test_model(t, 2, t->ver->allow, 0x4003, 2);
+	sart_test_check(test, t);
+	KUNIT_ASSERT_EQ(test, apple_sart_remove_allowed_region(sart, base, 0x4000), 0);
+	KUNIT_EXPECT_EQ(test, apple_sart_remove_allowed_region(sart, base, 0x4000), -EINVAL);
+	sart_test_model(t, 1, 0, 0, 0);
+	sart_test_check(test, t);
+	KUNIT_EXPECT_EQ(test, apple_sart_remove_allowed_region(sart, base + 0x3000, 0x2000), 0);
+	KUNIT_EXPECT_EQ(test, sart->used_entries, 0UL);
+}
+
+/* Matching register contents alone cannot confer ownership. */
+static void sart_test_remove_unowned(struct kunit *test)
+{
+	struct sart_test *t = sart_test_new(test, test->param_value);
+
+	sart_test_preload(t, 5, t->ver->allow, 0x4000, 1);
+	KUNIT_EXPECT_EQ(test,
+			apple_sart_remove_allowed_region(&t->sart, SART_TEST_PG(0x4000), 0x1000),
+			-EINVAL);
+	sart_test_check(test, t);
+}
+
+static void sart_test_drop_write(struct apple_sart *sart, int index, u8 flags,
+				 phys_addr_t paddr, size_t size)
+{
+}
+
+static void sart_test_write_failure(struct kunit *test)
+{
+	struct sart_test *t = sart_test_new(test, &sart_test_vers[2]);
+	struct apple_sart_ops ops = sart_ops_v3;
+	struct apple_sart *sart = &t->sart;
+	phys_addr_t base = SART_TEST_PG(0x4000);
+
+	sart->ops = &ops;
+	sart->replay_valid = true;
+	ops.set_entry = sart_test_drop_write;
+	KUNIT_ASSERT_EQ(test, apple_sart_add_allowed_region(sart, base, 0x1000), -EAGAIN);
+	KUNIT_EXPECT_EQ(test, sart->used_entries, 0UL);
+	KUNIT_EXPECT_EQ(test, sart->saved[0].flags, 0);
+	sart_test_check(test, t);
+
+	ops.set_entry = sart3_set_entry;
+	KUNIT_ASSERT_EQ(test, apple_sart_add_allowed_region(sart, base, 0x1000), 0);
+	ops.set_entry = sart_test_drop_write;
+	KUNIT_EXPECT_EQ(test, apple_sart_remove_allowed_region(sart, base, 0x1000), -EIO);
+	KUNIT_EXPECT_EQ(test, sart->used_entries, BIT(0));
+	KUNIT_EXPECT_EQ(test, sart->saved[0].paddr, base);
+	sart_test_model(t, 0, t->ver->allow, 0x4000, 1);
+	sart_test_check(test, t);
+
+	ops.set_entry = sart3_set_entry;
+	KUNIT_EXPECT_EQ(test, apple_sart_remove_allowed_region(sart, base, 0x1000), 0);
+	KUNIT_EXPECT_EQ(test, sart->used_entries, 0UL);
+	KUNIT_EXPECT_EQ(test, sart->saved[0].flags, 0);
+}
+
+/* Simulate a partial enable followed by a stuck config register. */
+static void sart_test_stuck_entry(struct apple_sart *sart, int index, u8 flags,
+				  phys_addr_t paddr, size_t size)
+{
+	if (flags)
+		sart3_set_entry(sart, index, 1, paddr, size);
+}
+
+static void sart_test_failed_rollback(struct kunit *test)
+{
+	struct sart_test *t = sart_test_new(test, &sart_test_vers[2]);
+	struct apple_sart_ops ops = sart_ops_v3;
+	struct apple_sart *sart = &t->sart;
+
+	sart->ops = &ops;
+	ops.set_entry = sart_test_stuck_entry;
+	KUNIT_ASSERT_EQ(test, apple_sart_add_allowed_region(sart, 0x1000, 0x1000), -EIO);
+	KUNIT_EXPECT_EQ(test, sart->used_entries, BIT(0));
+	ops.set_entry = sart3_set_entry;
+	KUNIT_ASSERT_EQ(test, apple_sart_add_allowed_region(sart, 0x2000, 0x1000), 0);
+	sart_test_model(t, 0, 1, 1, 1);
+	sart_test_model(t, 1, t->ver->allow, 2, 1);
+	sart_test_check(test, t);
+	KUNIT_EXPECT_EQ(test, apple_sart_remove_allowed_region(sart, 0x1000, 0x1000), 0);
+	KUNIT_EXPECT_EQ(test, sart->used_entries, BIT(1));
+}
+
+static void sart_test_pending_replacement(struct kunit *test)
+{
+	struct sart_test *t = sart_test_new(test, &sart_test_vers[2]);
+	struct apple_sart *sart = &t->sart;
+
+	KUNIT_ASSERT_EQ(test, apple_sart_add_allowed_region(sart, 0x1000, 0x1000), 0);
+	apple_sart_save_now(sart);
+	KUNIT_ASSERT_EQ(test, apple_sart_remove_allowed_region(sart, 0x1000, 0x1000), 0);
+	KUNIT_ASSERT_EQ(test, apple_sart_add_allowed_region(sart, 0x7000, 0x2000), 0);
+	memset(t->regs, 0, SART_TEST_REGS_SIZE);
+	apple_sart_restore(sart);
+	sart_test_model(t, 0, t->ver->allow, 7, 2);
+	sart_test_check(test, t);
+	KUNIT_ASSERT_EQ(test, apple_sart_replay(sart), 0);
+	sart_test_check(test, t);
+}
+
+/* A damaged address in slot 0 must not steal the removal of slot 1. */
+static void sart_test_readback_alias(struct kunit *test)
+{
+	struct sart_test *t = sart_test_new(test, &sart_test_vers[2]);
+	struct apple_sart *sart = &t->sart;
+
+	KUNIT_ASSERT_EQ(test, apple_sart_add_allowed_region(sart, 0x1000, 0x1000), 0);
+	KUNIT_ASSERT_EQ(test, apple_sart_add_allowed_region(sart, 0x2000, 0x1000), 0);
+	sart_test_wr(t, 0x40, 2);
+	KUNIT_EXPECT_EQ(test, apple_sart_remove_allowed_region(sart, 0x2000, 0x1000), -EIO);
+	KUNIT_EXPECT_EQ(test, sart->used_entries, BIT(0) | BIT(1));
+	sart_test_model(t, 0, t->ver->allow, 2, 1);
+	sart_test_model(t, 1, t->ver->allow, 2, 1);
+	sart_test_check(test, t);
+
+	/* A later slot partially covering an earlier grant also prevents release. */
+	sart_test_wr(t, 0x40, 1);
+	sart_test_wr(t, 0x44, 0);
+	sart_test_wr(t, 0x84, 2);
+	KUNIT_EXPECT_EQ(test, apple_sart_remove_allowed_region(sart, 0x1000, 0x1000), -EIO);
+	KUNIT_EXPECT_EQ(test, sart->used_entries, BIT(0) | BIT(1));
+	sart_test_wr(t, 0x44, 2);
+	sart_test_wr(t, 0x84, 1);
+	KUNIT_EXPECT_EQ(test, apple_sart_remove_allowed_region(sart, 0x2000, 0x1000), 0);
+	KUNIT_EXPECT_EQ(test, sart->used_entries, BIT(0));
+}
+
 static struct kunit_case sart_test_cases[] = {
+	KUNIT_CASE(sart_test_readback_alias),
+	KUNIT_CASE_PARAM(sart_test_end_of_table, sart_test_ver_gen_params),
+	KUNIT_CASE_PARAM(sart_test_balanced_grants, sart_test_ver_gen_params),
+	KUNIT_CASE_PARAM(sart_test_remove_unowned, sart_test_ver_gen_params),
+	KUNIT_CASE(sart_test_write_failure),
+	KUNIT_CASE(sart_test_failed_rollback),
+	KUNIT_CASE(sart_test_pending_replacement),
 	KUNIT_CASE(sart_test_add_encoding),
 	KUNIT_CASE_PARAM(sart_test_add_fills_table, sart_test_ver_gen_params),
 	KUNIT_CASE_PARAM(sart_test_add_skips_protected, sart_test_ver_gen_params),

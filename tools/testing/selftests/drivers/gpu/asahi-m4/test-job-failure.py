@@ -33,7 +33,7 @@ def function(text, name):
     return function_from(text, 'fn ' + name + '(')
 
 queue_methods = '\n'.join(function(queue_source, name) for name in ['cancel', 'check', 'cancelled_through', 'is_compute_retired'])
-methods = '\n'.join(function(source, name) for name in ['latch_failure', 'complete', 'finish', 'is_started', 'try_start_inline', 'start', 'check_command_dependencies', 'command_retired', 'note_full_retirement', 'mark_terminal_retired', 'waits_on_queue'])
+methods = '\n'.join(function(source, name) for name in ['latch_failure', 'complete', 'finish', 'is_started', 'try_start_inline', 'start', 'render_dependencies_retired', 'check_command_dependencies', 'command_published', 'command_retired', 'note_full_retirement', 'mark_terminal_retired', 'waits_on_queue'])
 push_method = function_from(source, 'pub(crate) fn push(&mut self, job: Arc<Job>')
 sched_new_method = function_from(source, 'pub(crate) fn new(dev: &device::Device)')
 fence_methods = '\n'.join(function(fence_source, name) for name in ['dependency_status', 'check_dependencies', 'wait_dependencies'])
@@ -100,7 +100,7 @@ impl Fence {
         self.signals.lock().unwrap().push((result,status));
     }
 }
-mod command { pub(crate) use super::{Order, COMPUTE}; }
+mod command { pub(crate) use super::{Order, COMPUTE, RENDER}; }
 struct QueueState { completed:[AtomicU64;2],published:[AtomicU64;2],cancelled_at:[AtomicU64;2],compute_ooo:AtomicU64 }
 impl QueueState { QUEUE_METHODS }
 struct FenceOrigin { queue:Arc<QueueState>, last_ordinal:[Option<u64>;2], failed:AtomicBool }
@@ -589,6 +589,72 @@ fn compute_ooo_retirement_tracks_gaps_and_rejects_unpublished_or_duplicate() {
     assert_eq!(queue.completed[COMPUTE].load(Ordering::Acquire),4);
     assert_eq!(queue.compute_ooo.load(Ordering::Acquire),0);
 }
+fn render_consumer(cross:bool, cancel:bool) {
+    let status=Arc::new(Status::new());
+    let q=job(0,status.clone()).queue.clone();
+    let renders=vec![Order::new([0;2],[0,0],[NONE;2],[0;2],RENDER).unwrap(),
+                     Order::new([0;2],[1,0],[NONE;2],[0;2],RENDER).unwrap()];
+    let producer=job_with_orders(1,status.clone(),vec![],renders,q.clone());
+    let destination=if cross {job(3,status.clone()).queue.clone()} else {q.clone()};
+    let prior=if cross {[0;2]} else {[1,0]};
+    let mut consumer=job_with_orders(2,status.clone(),vec![],vec![
+        Order::new([2,0],[0;2],[NONE;2],prior,COMPUTE).unwrap()],destination);
+    if cross {
+        Arc::get_mut(&mut consumer).unwrap().fw_waits.push(
+            FenceOrigin::new(q.clone(),[Some(1),None]));
+    }
+    assert_eq!(consumer.check_command_dependencies(0),Err(EAGAIN));
+    producer.command_published(0);
+    producer.command_published(1);
+    // Publication and the FS service stamp both precede a full host receipt.
+    for _ in 0..2 {
+        assert_eq!(consumer.check_command_dependencies(0),Err(EAGAIN));
+    }
+    assert_eq!(job_with_orders(4,status,vec![],vec![
+        Order::new([2,0],[0;2],[NONE;2],[0;2],COMPUTE).unwrap()],q.clone())
+        .check_command_dependencies(0),Ok(()));
+    if cancel {
+        q.cancel(&producer.orders,0);
+        assert_eq!(consumer.check_command_dependencies(0),Err(ECANCELED));
+        consumer.complete(Err(ECANCELED));
+        consumer.complete(Ok(()));
+        assert_eq!(consumer.fence.signals.lock().unwrap().len(),1);
+    } else {
+        producer.command_retired(0).unwrap();
+        assert_eq!(consumer.check_command_dependencies(0),Ok(()));
+        assert_eq!(q.completed[RENDER].load(Ordering::Acquire),1);
+        assert!(producer.fence.signals.lock().unwrap().is_empty());
+        if cross {
+            consumer.fw_waits[0].mark_failed();
+            assert_eq!(consumer.check_command_dependencies(0),Err(ECANCELED));
+        }
+    }
+}
+#[test]
+fn local_render_wait_requires_exact_retirement() {
+    for cancel in [false,true] {render_consumer(false,cancel);}
+}
+#[test]
+fn converted_render_wait_requires_exact_retirement() {
+    for cancel in [false,true] {render_consumer(true,cancel);}
+}
+#[test]
+fn mixed_submission_waits_for_its_own_render_but_reverse_still_pipelines() {
+    for (first,second,barriers) in [(RENDER,COMPUTE,[1,NONE]),(COMPUTE,RENDER,[NONE,1])] {
+        let mut preceding=[0;2];
+        preceding[first]=1;
+        let status=Arc::new(Status::new());
+        let mixed=job_with_orders(1,status.clone(),vec![],vec![
+            Order::new([0;2],[0;2],[NONE;2],[0;2],first).unwrap(),
+            Order::new([0;2],preceding,barriers,[0;2],second).unwrap()
+        ],job(0,status).queue.clone());
+        mixed.command_published(0);
+        assert_eq!(mixed.check_command_dependencies(1),
+                   if first==RENDER {Err(EAGAIN)} else {Ok(())});
+        mixed.command_retired(0).unwrap();
+        assert_eq!(mixed.check_command_dependencies(1),Ok(()));
+    }
+}
 #[test]
 fn fw_wait_defers_until_producer_queue_publishes_and_propagates_failure() {
     let q1=Arc::new(QueueState{completed:[const{AtomicU64::new(0)};2],published:[const{AtomicU64::new(0)};2],cancelled_at:[const{AtomicU64::new(0)};2],compute_ooo:AtomicU64::new(0)});
@@ -748,11 +814,14 @@ with tempfile.TemporaryDirectory(prefix='m4-rust-job-') as directory:
     directory=pathlib.Path(directory); test=directory/'test.rs'; test.write_text(harness)
     binary=directory/'test'
     subprocess.run(rustc() + ['--edition=2021','--test',str(test),'-o',str(binary)],check=True)
-    result=subprocess.run([str(binary),'--nocapture'],check=True,text=True,capture_output=True)
+    result=subprocess.run([str(binary),'--nocapture'],text=True,capture_output=True)
     print(result.stdout,end='')
+    if result.returncode:
+        print(result.stderr, end='')
+        result.check_returncode()
     (OUT/'job-failure-host.log').write_text(result.stdout+result.stderr)
     (OUT/'job-failure-host.json').write_text(json.dumps({
         'source':str(SOURCE),'sha256':hashlib.sha256(SOURCE.read_bytes()).hexdigest(),
-        'result':'pass','test_groups':26,
+        'result':'pass','test_groups':result.stdout.count(' ... ok'),
         'limitations':'Production Job methods with host VM/fence mocks; actual DRM scheduler and firmware publication gates require kernel and execution integration validation.'
     },indent=2)+'\n')

@@ -58,6 +58,8 @@ static int macaudio_test_iface_write(struct kunit *test, struct macaudio_test_if
 
 	KUNIT_ASSERT_NOT_NULL(test, uval);
 	uval->value.enumerated.item[0] = item;
+	/* snd_ctl_elem_write() holds this across the put callback. */
+	guard(rwsem_write)(&f->t.ma->card.snd_card->controls_rwsem);
 	return macaudio_spk_iface_put(f->iface, uval);
 }
 

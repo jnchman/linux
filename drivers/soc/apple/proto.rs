@@ -396,6 +396,15 @@ mod tests {
     }
 
     #[test]
+    fn j516c_dart_page_uses_four_wire_units() -> Result {
+        let msg = shmem_registration(0x100_0000_4000, 0x4000)?;
+        let fields = decode(&msg);
+        assert_eq!(fields.data_lo, 0x1000_0004);
+        assert_eq!(fields.ty, 4);
+        Ok(())
+    }
+
+    #[test]
     fn shmem_registration_takes_the_largest_encodable_window() -> Result {
         let iova = u64::from(u32::MAX) << IOVA_SHIFT;
         let msg = shmem_registration(iova, 0xff << IOVA_SHIFT)?;

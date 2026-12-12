@@ -6,6 +6,8 @@ import hashlib
 import json
 from pathlib import Path
 import re
+import resource
+import signal
 import subprocess
 import tempfile
 
@@ -19,13 +21,114 @@ def function(source, name):
     return match.group()
 
 
+# Exercise the NHI path before the native CM even sees a router.
+NHI = r'''
+#include <assert.h>
+#include <stdbool.h>
+#include <errno.h>
+#include <stdio.h>
+#define BIT(n) (1U << (n))
+#define READ_ONCE(x) (x)
+#define EPROBE_DEFER 517
+#define dev_warn(...) ((void)0)
+#define dev_info(...) ((void)0)
+#define dev_dbg(...) ((void)0)
+struct apple_cio { const int *hw; bool pcie, kept; };
+struct apple_nhi {
+	struct apple_cio *acio;
+	struct { unsigned int quirks; } nhi;
+	bool cio_prepared;
+	bool *tb;
+};
+struct device { struct apple_nhi *nhi; };
+static int apple_cio_t8103_hw, apple_cio_t8132_hw, apple_cio_t6050_hw;
+static int owners, suspends;
+static bool cio_s2r = true;
+#define dev_get_drvdata(d) ((d)->nhi)
+#define apple_t6050_sleep_described() true
+#define apple_t8132_cio_sleep() true
+#define apple_nhi_cio_bind_owner(n) (++owners, (n)->cio_prepared = true, 0)
+#define apple_nhi_cio_bind_owner_t6050(n) apple_nhi_cio_bind_owner(n)
+#define apple_nhi_cio_suspend(n) (-EIO)
+#define apple_nhi_has_pcie_tunnel(a) ((a)->pcie)
+#define apple_nhi_pcie_link_kept(a) ((a)->kept)
+#define tb_has_apple_host_dp_tunnel(tb) (*(tb))
+#define tb_domain_suspend_noirq(tb) (++suspends, 0)
+/* NHI_FUNCTIONS */
+int main(void)
+{
+	bool dp = true;
+	struct apple_cio acio = { .hw = &apple_cio_t8103_hw, .pcie = true, .kept = true };
+	struct apple_nhi nhi = { .acio = &acio, .tb = &dp };
+	struct device dev = { .nhi = &nhi };
+	const unsigned int retained = QUIRK_NO_SYSTEM_SLEEP | QUIRK_KEEP_TUNNELS;
+
+	assert(!apple_nhi_cio_bind(&nhi) && !owners && !nhi.cio_prepared);
+	assert(!router_sleep && !apple_nhi_suspend_noirq(&dev));
+	assert(nhi.nhi.quirks == retained && suspends == 1);
+	/* A PCIe link lost after prepare would tear down the live DP route. */
+	acio.kept = false;
+	assert(apple_nhi_suspend_noirq(&dev) == -EBUSY && suspends == 1);
+	assert(nhi.nhi.quirks == QUIRK_NO_SYSTEM_SLEEP);
+	acio.pcie = false;
+	assert(!apple_nhi_suspend_noirq(&dev) && nhi.nhi.quirks == retained);
+	router_sleep = true;
+	assert(apple_nhi_suspend_noirq(&dev) == -EBUSY && suspends == 2);
+	dp = false;
+	assert(!apple_nhi_suspend_noirq(&dev) && !nhi.nhi.quirks && suspends == 3);
+	acio.hw = &apple_cio_t8132_hw;
+	assert(!apple_nhi_cio_bind(&nhi) && owners == 1);
+	acio.hw = &apple_cio_t6050_hw;
+	assert(!apple_nhi_cio_bind(&nhi) && owners == 2);
+	puts("PASS T6031 CIO ownership, tunnel retention and pre-suspend veto");
+}
+'''
+
+
+def check_nhi(src, out):
+    apple = src['drivers/thunderbolt/apple.c']
+    die = src['arch/arm64/boot/dts/apple/t6031-dieX.dtsi']
+    for kind in ('acio', 'nhi'):
+        pairs = re.findall(r'compatible = "apple,t6031-usb4-' + kind +
+                           r'",\s*"([^"]+)";', die)
+        assert pairs == [f'apple,t8103-usb4-{kind}'] * 3
+        table = apple.split(f'apple_{kind}_match[] = {{', 1)[1].split('};', 1)[0]
+        assert 'apple,t6031-usb4-' not in table and pairs[0] in table
+        if kind == 'acio':
+            assert re.search(r'"apple,t8103-usb4-acio",\s*\.data = &apple_cio_t8103_hw,', table)
+    defs = re.findall(r'^#define QUIRK_(?:NO_SYSTEM_SLEEP|KEEP_TUNNELS)\s+BIT\(\d+\)',
+                      src['drivers/thunderbolt/nhi.h'], re.M)
+    default = re.search(r'^static bool router_sleep[^;]*;', apple, re.M).group()
+    bind = function(src['drivers/thunderbolt/apple-cio-sleep.c'], 'apple_nhi_cio_bind')
+    suspend = function(apple, 'apple_nhi_suspend_noirq')
+    code = NHI.replace('/* NHI_FUNCTIONS */', '\n'.join([*defs, default, bind, suspend]))
+    variants = {
+        'nhi': code,
+        'wrong-owner': code.replace('hw != &apple_cio_t8132_hw', 'hw == &apple_cio_t8132_hw'),
+        'lose-retention': code.replace('if (!READ_ONCE(router_sleep))', 'if (false)'),
+        'skip-veto': code.replace('if (apple_nhi_has_pcie_tunnel(anhi->acio))', 'if (false)'),
+    }
+    for name, unit in variants.items():
+        binary = out / name
+        subprocess.run(['cc', '-Wall', '-Werror', '-x', 'c', '-', '-o', str(binary)],
+                       input=unit, text=True, check=True)
+        run = subprocess.run([str(binary)], capture_output=True, text=True)
+        assert run.returncode == (0 if name == 'nhi' else -signal.SIGABRT), (name, run.stderr)
+        if name == 'nhi':
+            print(run.stdout, end='')
+    print('PASS 3 NHI negative controls')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--output', type=Path)
     args = parser.parse_args()
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     paths = ['drivers/thunderbolt/path-sleep.c', 'drivers/thunderbolt/tunnel.c',
              'drivers/thunderbolt/tb-cio-sleep.c', 'drivers/thunderbolt/tb_regs.h',
-             'drivers/thunderbolt/nhi.h']
+             'drivers/thunderbolt/nhi.h', 'drivers/thunderbolt/apple.c',
+             'drivers/thunderbolt/apple-cio-sleep.c',
+             'arch/arm64/boot/dts/apple/t6031-dieX.dtsi']
     src = {p: (ROOT / p).read_text() for p in paths}
     regs = re.search(r'struct tb_regs_hop \{.*?\} __packed;', src[paths[3]], re.S).group()
     # The host's sleep-in-place quirks, as the NHI driver sets them.
@@ -81,6 +184,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix='tb-cio-') as tmp:
         out = args.output or Path(tmp)
         out.mkdir(parents=True, exist_ok=True)
+        check_nhi(src, out)
         results = {}
         for name, text in variants.items():
             source, binary = out / (name + '.c'), out / name

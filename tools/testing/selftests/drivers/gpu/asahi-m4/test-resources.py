@@ -5409,6 +5409,91 @@ pub mod g16 {
             drop(live);
         }
 
+        // Exercise the shared-manager part of Cache::prepare with its real occupancy
+        // leases. The surrounding scheduler is assumed to accept every prepared job.
+        #[test]
+        fn t6031_reuse_failure_and_six_successive_windows() {
+            use g16::hw::{client,sizes};
+            use g16::resources::{pick_compute_uma_slot,ComputeUmaOccupancy};
+            use g16::object::FAIL_FW_ALLOC;
+            struct Ready {
+                compute_uma:Option<Uma>,
+                compute_uma_occ:Option<ComputeUmaOccupancy>,
+                compute_uma_va_idx:usize,
+            }
+            struct Hints<'a> {
+                compute_seeds:u32,
+                quarantined_compute_uma_mask:u32,
+                next_compute_uma_slot:AtomicU32,
+                compute_uma_slot_users:&'a sync::Arc<[AtomicU32;sizes::COMPUTE_UMA_SLOTS]>,
+            }
+            let vm=vm(6031);
+            let (bind,live,_)=g16::vm::test_live_token();
+            let users=sync::Arc::new([const{AtomicU32::new(0)};sizes::COMPUTE_UMA_SLOTS],0).unwrap();
+            let mut hints=Hints{compute_seeds:sizes::T6031_COMPUTE_SEEDS,
+                quarantined_compute_uma_mask:0,next_compute_uma_slot:AtomicU32::new(0),
+                compute_uma_slot_users:&users};
+            let mut ready=Ready{compute_uma:None,compute_uma_occ:None,compute_uma_va_idx:0};
+            let mut accepted=[0u64;2];
+            let submit=|ready:&mut Ready,hints:&Hints,counts:[u64;2],
+                            accepted:&mut [u64;2],compute_scs:bool|->Result {
+                let compute=counts[1]!=0;
+                __PREPARE_UMA__
+                __ACCEPT_COUNTS__
+                Ok(())
+            };
+            let occupancy=|| users.iter().map(|v|v.load(Ordering::Acquire)).sum::<u32>();
+            let mut slots=Slots::new().unwrap();
+            let mut held=vec![];
+            for window in 0..6 {
+                let before=accepted;
+                let old=ready.compute_uma.as_ref().map(|u|u.id);
+                FAIL_FW_ALLOC.with(|c|c.set(1));
+                assert_eq!(submit(&mut ready,&hints,[0,4],&mut accepted,false),Err(ENOMEM));
+                assert_eq!(accepted,before);
+                assert_eq!(ready.compute_uma_va_idx,window);
+                assert_eq!(ready.compute_uma.as_ref().map(|u|u.id),old);
+                assert_eq!(occupancy(),u32::from(window!=0));
+                for count in [1,3,4,8] {
+                    for _ in 0..2 {
+                        submit(&mut ready,&hints,[0,count],&mut accepted,false).unwrap();
+                        let u=ready.compute_uma.as_ref().unwrap();
+                        assert_eq!(u.pool.gva,Some(client::large_compute_pool(window as u64)));
+                        assert_eq!(u.pool.size,32768*4096);
+                        assert_eq!(u.seeds,32768);
+                        assert_eq!(occupancy(),1);
+                        assert_eq!(ready.compute_uma_va_idx,window+1);
+                        let c=publish(&mut slots,u,count as u32).unwrap();
+                        assert_eq!(u.outstanding() as u64,count);
+                        assert!(retire(&mut slots,u,&c,count as u32));
+                    }
+                }
+                let u=ready.compute_uma.as_ref().unwrap();
+                assert_eq!(u.submitted.load(Ordering::Acquire),32);
+                hints.quarantined_compute_uma_mask |= 1<<u.uma_slot_idx;
+                held.push(u.clone());
+                assert_eq!(held.iter().map(|u|u.pool.size).sum::<usize>(),(window+1)*(128<<20));
+            }
+            assert_eq!(submit(&mut ready,&hints,[0,8],&mut accepted,false),Err(EIO));
+            assert_eq!(accepted,[0,192]);
+            assert_eq!(ready.compute_uma_va_idx,6);
+            assert_eq!(occupancy(),1);
+            // SCS uses private units even when all shared windows are exhausted.
+            let private=g16::slots::Placement::Scs{seeds:g16::rt::MAX_SCS_SEEDS};
+            let mut objects=Objects::new();
+            let slot=g16::slots::ComputeSlot::new_in(&mut objects,&g16::object::Factory,
+                0,0,private,&g16::object::test_unit_cmds(0)).unwrap();
+            assert!(slot.private_uma.is_some());
+            submit(&mut ready,&hints,[0,1],&mut accepted,true).unwrap();
+            assert_eq!(accepted,[0,193]);
+            assert_eq!(ready.compute_uma_va_idx,6);
+            drop(ready);
+            drop(held);
+            drop(bind);
+            drop(live);
+            assert_eq!(occupancy(),0);
+        }
+
         // A large placement is only a VM's shared compute pool: render allocators and compute
         // units refuse it, and it must hold more than the base seeds in whole rows that fit
         // its window.
@@ -6338,6 +6423,21 @@ assert object_source.count('let clean = req.class == Class::FwCoherent && req.lo
 # Restoring a shrunk render UMA pool: before SUBMIT accepts a render, and it fails without it. The
 # idle shrink follows GPU work after its full delay and reads what firmware holds under the lock.
 prepare_fn = item(resources_source, 'pub(crate) fn prepare(\n        self: &Arc<Self>,')
+assert 'vm_compute_pipes: 1,' in module(hw, 't6031')
+assert 'const COMPUTE_PIPES: usize = 16;' in module(hw, 'sizes')
+pool = prepare_fn[prepare_fn.index('if compute && !compute_scs {'):
+                  prepare_fn.index('if ready.compute.is_none()')] + '}'
+pool = (pool.replace('super::hw::sizes::', 'sizes::')
+        .replace('&self.factory', '&g16::object::Factory')
+        .replace('&self.bind', '&bind').replace('&self.live', '&live'))
+submit = item((production/'queue.rs').read_text(), 'fn submit_job(')
+assert (submit.index('.prepare(&self.vm, &submission.commands, hints)?')
+        < submit.index('self.scheduler.push(') < submit.index('self.accepted[command::RENDER] +='))
+counts = '\n'.join(line for line in submit.splitlines() if 'self.accepted[' in line and '+=' in line)
+assert len(counts.splitlines()) == 2
+counts = (counts.replace('self.accepted', 'accepted').replace('submission.counts', 'counts')
+          .replace('command::RENDER', '0').replace('command::COMPUTE', '1'))
+source = source.replace('__PREPARE_UMA__', pool).replace('__ACCEPT_COUNTS__', counts)
 regrow_call = 'base.regrow_uma(&self.shared, &self.factory, &vm.vm)?;'
 assert prepare_fn.count(regrow_call) == 1, 'Cache::prepare must fail a SUBMIT whose render UMA pool it cannot restore'
 assert prepare_fn.index('self.ready.lock()') < prepare_fn.index('if render && ready.render.is_none()') < prepare_fn.index(regrow_call) < prepare_fn.index('RenderPrepGuard::enter(self)'), 'Cache::prepare must restore the render UMA pool under ready, before it accepts the render'

@@ -76,7 +76,8 @@ ASAHI_TESTS = {
         '--mutation', ('drop-t8132-protocol', 'drop-t6030-protocol',
                        'set-t6030-powered-638',
                        'drop-register-qualified', 'drop-sleep-guard',
-                       'drop-handoff-guard'), []),
+                       'drop-handoff-guard', 'allow-gated-clock',
+                       'accept-stopped-clock'), []),
     'g18-stage9-worker-tests.py': [(out(), PASS)] + mutations(
         '--mutation', ['no-wait', 'signal-before-drop'], out()),
     'g18-compute-resources-feature-tests.py': [([], PASS)] + mutations(

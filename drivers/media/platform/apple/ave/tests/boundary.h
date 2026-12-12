@@ -20,7 +20,80 @@ struct ave_dev {
 	u32 mctf_pool_changed;
 };
 
+#ifndef TEST_BASELINE
+#include <linux/videodev2.h>
+#include <stddef.h>
+
+struct file {
+	struct ave_ctx *ctx;
+};
+
+struct vb2_queue {
+	struct ave_ctx *priv;
+	unsigned int type, count;
+};
+
+struct v4l2_ctrl_handler { int unused; };
+
+struct v4l2_ctrl {
+	struct v4l2_ctrl_handler *handler;
+	u32 id;
+	s32 val;
+};
+
+struct device;
+#define container_of(ptr, type, member) ((type *)((char *)(ptr) - offsetof(type, member)))
+#define ave_file_to_ctx(file) ((file)->ctx)
+#define v4l2_m2m_get_vq(queues, type) (&(queues)[V4L2_TYPE_IS_OUTPUT(type)])
+#define vb2_is_busy(q) ((q)->count != 0)
+#define vb2_get_num_buffers(q) ((q)->count)
+#define vb2_get_drv_priv(q) ((q)->priv)
+#define WRITE_ONCE(x, value) ((x) = (value))
+#define SZ_64K 65536U
+#define SZ_32M (32 * SZ_1M)
+#define PAGE_ALIGN(x) ALIGN((x), SZ_16K)
+#define roundup_pow_of_two(x) (1UL << (64 - __builtin_clzl((x) - 1UL)))
+#define DIV_ROUND_UP_ULL DIV_ROUND_UP
+static inline u32 DIV_ROUND_CLOSEST(u32 x, u32 y)
+{
+	return (x + y / 2) / y;
+}
+
+static inline u32 rounddown(u32 x, u32 y)
+{
+	return x / y * y;
+}
+
+#define min(x, y) min_t(u32, x, y)
+#define clamp(x, lo, hi) min(max(x, lo), hi)
+#define clamp_t(t, x, lo, hi) clamp((t)(x), lo, hi)
+#define dev_info_ratelimited dev_info
+
+static int ave_s_ctrl(struct v4l2_ctrl *ctrl);
+
+static int v4l2_ctrl_s_ctrl(struct v4l2_ctrl *ctrl, s32 value)
+{
+	if (ctrl->val == value)
+		return 0;
+	ctrl->val = value;
+	return ave_s_ctrl(ctrl);
+}
+
+#define v4l2_ctrl_g_ctrl(ctrl) ((ctrl)->val)
+#endif
+
 struct ave_ctx {
+#ifndef TEST_BASELINE
+	struct { struct vb2_queue m2m_ctx[2]; } fh;
+	struct v4l2_ctrl_handler hdl;
+	struct v4l2_ctrl *hevc_profile_ctrl;
+	struct v4l2_pix_format_mplane src_fmt, dst_fmt;
+	struct v4l2_fract timeperframe;
+	u32 h264_profile, h264_min_qp, h264_max_qp, h264_level;
+	u32 hevc_profile, hevc_min_qp, hevc_max_qp, hevc_level;
+	u32 bitrate, bitrate_mode, quality, gop_size, b_frames;
+	bool hevc_profile_auto, colorimetry_set, prioritize_speed, force_key_frame;
+#endif
 	struct ave_dev *ave;
 	struct ave_session *sess;
 	u64 fps_now;

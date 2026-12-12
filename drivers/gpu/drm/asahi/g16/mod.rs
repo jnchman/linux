@@ -276,6 +276,7 @@ pub(crate) struct Shared {
     unbound_pinning: AtomicBool,
     /// Number of flights currently active under `Shared::state`, for poll worker placement.
     pub(crate) active_flights: AtomicU32,
+    poll_counts: poll::PollCounts,
     /// Smoothed recent flight duration in microseconds (0 before first retirement), used to
     /// shorten the fallback hrtimer interval on sub-100 us workloads.
     pub(crate) ewma_flight_us: AtomicU32,
@@ -402,6 +403,7 @@ impl WorkItem<POLL_WORK> for Shared {
             this.drain_orphan();
             return;
         }
+        this.poll_counts.execute();
         this.run_poll();
     }
 }
@@ -611,6 +613,9 @@ impl Shared {
     /// Wakes the CPU feed-boost worker outside `Shared::state` when refill gaps cross threshold.
     pub(crate) fn queue_feed(self: &Arc<Self>) {
         if !self.sleeping.load(Ordering::Acquire) && self.feed.take_pending() {
+            self.poll_counts
+                .feed_requests
+                .fetch_add(1, Ordering::Relaxed);
             let _ = self.feed_wq.enqueue::<Arc<Shared>, FEED_WORK>(self.clone());
         }
     }
@@ -731,6 +736,7 @@ pub(crate) struct Firmware {
     pub(crate) last_housekeeping_ns: u64,
     /// Monotonic timestamp (ns) of the last auxiliary (log/ktrace/stats) ring drain.
     pub(crate) last_aux_drain_ns: u64,
+    activity: poll::Activity,
 }
 
 /// A G16 GPU.
@@ -784,8 +790,8 @@ impl Gpu {
             performance.frequency[..performance.count].iter().copied(),
         );
         let max_pstate = state_frequencies.map_or(0, |s| s.max_pstate());
-        let sample_at_startup =
-            admitted.adt.layout.idle_power_off && power.arm_startup_sampling();
+        let idle_power_off = admitted.adt.layout.idle_power_off;
+        let sample_at_startup = idle_power_off && power.arm_startup_sampling();
         let data = admitted.adt.data.clone();
         // pin_init exposes initialized fields by name, so `dev` is shadowed after
         // the platform-device field. Retain the typed DRM device before that point.
@@ -819,6 +825,7 @@ impl Gpu {
                 unbound_cluster_cpu: AtomicU32::new(u32::MAX),
                 unbound_pinning: AtomicBool::new(false),
                 active_flights: AtomicU32::new(0),
+                poll_counts: poll::PollCounts::default(),
                 ewma_flight_us: AtomicU32::new(0),
                 last_submit_ns: AtomicU64::new(0),
                 wait_hint_streak: AtomicU32::new(0),
@@ -876,6 +883,7 @@ impl Gpu {
         firmware
             .events
             .configure_telemetry(cfg.telemetry_protocol, max_pstate, stats::MAX_AGE_NS);
+        firmware.activity = poll::Activity::new(engine::now_ns());
         *shared.state.lock() = Some(firmware);
         // The PMP's request for the GPU while its firmware runs, where the device tree names
         // one: macOS holds it from its GPU's start (T6030 PTD request bit 4).
@@ -893,6 +901,7 @@ impl Gpu {
                     shared.clone(),
                     cfg,
                     state_frequencies,
+                    idle_power_off,
                 ))),
                 ..Default::default()
             },
@@ -938,16 +947,24 @@ impl Gpu {
 impl Firmware {
     /// Observes the GPU power state (safely guarded by the PPL handoff lock) and advances
     /// the statistics telemetry epoch/cutoff if the GPU gated, un-gated, or resumed from sleep.
-    pub(crate) fn observe_statistics_power(&mut self) {
+    /// Return the same guarded sample for the clock reader without another register access.
+    pub(crate) fn observe_statistics_power(&mut self) -> Option<u32> {
         if self.events.statistics_suspended()
             || self.session.shared.sleeping.load(Ordering::Acquire)
         {
-            return;
+            return None;
         }
-        let powered = self.session.gpu_powered().unwrap_or(false);
+        use event::PowerObservation;
+
+        let observation = match self.session.observed_pstate() {
+            Ok(None) if self.session.idle_power_off() => PowerObservation::Gated,
+            Ok(None | Some(0)) => PowerObservation::Stopped,
+            Ok(Some(row)) => PowerObservation::Active(row),
+            Err(_) => PowerObservation::ReadError,
+        };
         let epoch = self.session.shared.sleep_epoch.load(Ordering::Acquire);
         self.events
-            .observe_statistics_power(self.channels.stats_ring(), powered, epoch);
+            .observe_statistics_power(self.channels.stats_ring(), observation, epoch)
     }
 
     /// Builds the graphs and the engine after READY. On failure the firmware stays at READY,
@@ -1040,6 +1057,7 @@ impl Firmware {
                 vms,
                 last_housekeeping_ns: 0,
                 last_aux_drain_ns: 0,
+                activity: poll::Activity::default(),
             }))
             .unwrap_or_else(|e| match e {});
         if let Err(error) = firmware.init_graphs() {

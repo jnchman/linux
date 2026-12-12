@@ -19,8 +19,10 @@
 //! acknowledge. The quiet commit idles firmware. A canceled registration discards the snapshot
 //! and reasserts the running request. A real wake restores SRAM before RUN.
 
+#[cfg(not(test))]
 use core::sync::atomic::Ordering;
 
+#[cfg(not(test))]
 use kernel::{
     bindings,
     prelude::*,
@@ -29,16 +31,94 @@ use kernel::{
     workqueue::{DelayedWork, Work},
 };
 
-use super::hw::{SleepSram, SleepStop};
-use super::recovery::now_ns;
-use super::regs::{self, ASC_RUN};
-use super::{Firmware, Gpu, Shared};
+#[cfg(not(test))]
+use super::{
+    hw::{SleepSram, SleepStop},
+    recovery::now_ns,
+    regs::{self, ASC_RUN},
+    Firmware, Gpu, Shared,
+};
+#[cfg(not(test))]
 use crate::driver::{AsahiPlatformDriverData, SleepOps};
 
+#[cfg(test)]
+type Result<T = ()> = core::result::Result<T, i32>;
+#[cfg(test)]
+const EBUSY: i32 = -16;
+#[cfg(test)]
+const ENODATA: i32 = -61;
+
+fn prepare(qualified: bool, down: impl FnOnce() -> Result) -> Result {
+    if !qualified {
+        return Err(EBUSY);
+    }
+    down()
+}
+
+#[derive(Debug, PartialEq)]
+enum Wake {
+    Abort,
+    Dark,
+    Hold,
+    Restart(bool),
+}
+
+fn completion(stopped: Option<bool>, real: bool, dark: bool, was_dark: bool, held: bool) -> Wake {
+    if !real && !was_dark {
+        return if stopped == Some(false) {
+            Wake::Abort
+        } else {
+            Wake::Hold
+        };
+    }
+    if dark {
+        return Wake::Dark;
+    }
+    Wake::Restart(was_dark || stopped == Some(true) || (stopped.is_none() && held))
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Sram {
+    Unused,
+    BestEffort,
+    Required,
+}
+
+impl Sram {
+    fn for_profile(chip: u32, described: bool) -> Self {
+        match (chip, described) {
+            (_, false) => Self::Unused,
+            // G15S was qualified with a warning on write-back failure.
+            (0x6030, true) => Self::BestEffort,
+            (_, true) => Self::Required,
+        }
+    }
+}
+
+fn restart(
+    sram: Sram,
+    saved: bool,
+    restore: impl FnOnce() -> Result,
+    run: impl FnOnce() -> Result,
+) -> Result {
+    match (sram, saved) {
+        (Sram::Required, false) => return Err(ENODATA),
+        (Sram::Required, true) => restore()?,
+        (Sram::BestEffort, true) => {
+            let _ = restore();
+        }
+        _ => {}
+    }
+    run()
+}
+
 /// Time work in flight gets to finish before the sleep is refused.
+#[cfg(not(test))]
 const DRAIN_NS: u64 = 3_000_000_000;
+#[cfg(not(test))]
 const DRAIN_TICK_MS: i64 = 2;
 
+#[cfg(not(test))]
 extern "C" {
     fn asahi_g16_tvm_enable(dev: *mut core::ffi::c_void) -> core::ffi::c_int;
     fn asahi_g16_commit_prepare_ex(
@@ -74,6 +154,7 @@ extern "C" {
     ) -> core::ffi::c_int;
 }
 
+#[cfg(not(test))]
 impl Firmware {
     /// Nothing published, nothing waiting and no recovery under way.
     fn sleep_quiet(&mut self) -> Result<bool> {
@@ -131,6 +212,7 @@ impl Firmware {
     }
 }
 
+#[cfg(not(test))]
 impl Shared {
     /// The PMP's request for the GPU, where the device tree names one. The PMP may use a device
     /// whose request is set, so it's only ever set with the domain on.
@@ -287,7 +369,9 @@ impl Shared {
 
     /// Whether the commit stopped the firmware, if the stop was left to it.
     fn sleep_commit_finish(&self) -> Option<bool> {
-        let commit = self.sleep_commit.swap(core::ptr::null_mut(), Ordering::AcqRel);
+        let commit = self
+            .sleep_commit
+            .swap(core::ptr::null_mut(), Ordering::AcqRel);
         if commit.is_null() {
             return None;
         }
@@ -391,7 +475,7 @@ impl Shared {
 
     /// Raises the domain and restarts the firmware. A failure loses the device. `held`: the
     /// stop was made in `.prepare`, with the mailbox's receive interrupt masked.
-    fn sleep_up(self: &Arc<Self>, held: bool, restore_sram: bool) -> Result {
+    fn sleep_up(self: &Arc<Self>, held: bool, sram: Sram, saved: bool) -> Result {
         let started = now_ns();
         let result = {
             let mut state = self.state.lock();
@@ -401,26 +485,35 @@ impl Shared {
                         // As macOS: the request once the domain is on, before the firmware's
                         // mailbox and handshake.
                         self.pmp_request(true);
-                        if restore_sram {
-                            // The SRAM the stop saved, back before the run bit, as macOS does.
-                            // SAFETY: Writes back what the stop saved, with GFX on.
-                            let ret = unsafe { asahi_g16_sram_restore() };
-                            if ret != 0 {
-                                dev_warn!(
-                                    self.dev.as_ref(),
-                                    "GPU SRAM not written back: {}\n", ret
-                                );
-                            }
-                        }
-                        firmware.sleep_restart(held).map(|()| {
-                            firmware.events.invalidate_statistics();
-                        })
+                        restart(
+                            sram,
+                            saved,
+                            || {
+                                // SAFETY: Writes back what the stop saved, with GFX on.
+                                let ret = unsafe { asahi_g16_sram_restore() };
+                                if ret != 0 {
+                                    dev_warn!(
+                                        self.dev.as_ref(),
+                                        "GPU SRAM not written back: {}\n",
+                                        ret
+                                    );
+                                }
+                                kernel::error::to_result(ret)
+                            },
+                            || firmware.sleep_restart(held),
+                        )
+                        .map(|()| firmware.events.invalidate_statistics())
                     })
                 }
+                _ if sram == Sram::Required => self.raise_domain().and(Err(ENODEV)),
                 _ => self.raise_domain(),
             }
         };
         self.sleep_epoch.fetch_add(1, Ordering::AcqRel);
+        // Latch a failed restart before submitters can observe the end of sleep.
+        if let Err(error) = result {
+            self.fail_stop(error);
+        }
         self.sleeping.store(false, Ordering::Release);
         match result {
             Ok(()) => {
@@ -434,29 +527,36 @@ impl Shared {
                 Ok(())
             }
             Err(error) => {
-                dev_err!(self.dev.as_ref(), "GPU firmware did not come back: {:?}\n", error);
-                self.fail_stop(error);
+                dev_err!(
+                    self.dev.as_ref(),
+                    "GPU firmware did not come back: {:?}\n",
+                    error
+                );
                 Err(error)
             }
         }
     }
 }
 
+#[cfg(not(test))]
 impl Gpu {
     /// Called before any device suspends. Only a sleep that powers the SoC down gets here.
     fn sleep_prepare(&self) -> Result {
-        if !self.cfg.deep_sleep {
-            return Err(EBUSY);
-        }
-        let result = self.shared.sleep_down(
-            self.cfg.sleep_stop,
-            self.cfg.sleep_quiet_stop,
-            self.cfg.sleep_sram,
-        );
-        if let Err(error) = result {
-            dev_warn!(self.shared.dev.as_ref(), "GPU refused sleep: {:?}\n", error);
-        }
-        result
+        prepare(self.cfg.deep_sleep, || {
+            let result = self.shared.sleep_down(
+                self.cfg.sleep_stop,
+                self.cfg.sleep_quiet_stop,
+                self.cfg.sleep_sram,
+            );
+            if let Err(error) = result {
+                dev_warn!(self.shared.dev.as_ref(), "GPU refused sleep: {:?}\n", error);
+            }
+            result
+        })
+    }
+
+    fn sleep_sram(&self) -> Sram {
+        Sram::for_profile(self.cfg.chip_id, self.cfg.sleep_sram.is_some())
     }
 
     /// Called after every device resumed, whether or not the sleep reached the hardware.
@@ -471,7 +571,8 @@ impl Gpu {
         let stopped = self.shared.sleep_commit_finish();
         let held = self.cfg.sleep_stop == SleepStop::Prepare;
         let was_dark = self.shared.sleep_dark_held.load(Ordering::Acquire);
-        if stopped == Some(false) && !real && !was_dark {
+        let wake = completion(stopped, real, dark, was_dark, held);
+        if wake == Wake::Abort {
             dev_info!(
                 self.shared.dev.as_ref(),
                 "sleep refused before the commit: GPU firmware never stopped\n"
@@ -484,7 +585,7 @@ impl Gpu {
             self.shared.poll_now();
             return;
         }
-        if dark && (real || was_dark) {
+        if wake == Wake::Dark {
             self.shared.sleep_dark_held.store(true, Ordering::Release);
             dev_info!(
                 self.shared.dev.as_ref(),
@@ -493,14 +594,11 @@ impl Gpu {
             return;
         }
         self.shared.sleep_dark_held.store(false, Ordering::Release);
-        let woken = real || was_dark;
-        if !woken && self.shared.sleep_hold() {
+        if wake == Wake::Hold && self.shared.sleep_hold() {
             return;
         }
-        let restore_sram = woken
-            && (was_dark || stopped == Some(true) || (stopped.is_none() && held))
-            && self.cfg.sleep_sram.is_some();
-        let _ = self.shared.sleep_up(held, restore_sram);
+        let saved = wake == Wake::Restart(true);
+        let _ = self.shared.sleep_up(held, self.sleep_sram(), saved);
     }
 
     /// Runs at `PM_POST_SUSPEND` if a dark-wake re-entry failed before `.prepare` reached us.
@@ -513,32 +611,33 @@ impl Gpu {
         }
         self.shared.sleep_dark_held.store(false, Ordering::Release);
         let held = self.cfg.sleep_stop == SleepStop::Prepare;
-        let restore_sram = self.cfg.sleep_sram.is_some();
         dev_info!(
             self.shared.dev.as_ref(),
             "dark wake over without a resume: restarting GPU firmware\n"
         );
-        let _ = self.shared.sleep_up(held, restore_sram);
+        let _ = self.shared.sleep_up(held, self.sleep_sram(), true);
     }
 }
 
 /// g16 has not opted into hibernation-restore containment; it keeps its
 /// current behaviour via the no-op default.
+#[cfg(not(test))]
 impl crate::gpu::HibRestoreContain for Gpu {}
 
 /// # Safety
 ///
 /// `dev` must be a device this driver is bound to, as for a PM core callback.
+#[cfg(not(test))]
 unsafe fn sleep_gpu<'a>(dev: *mut bindings::device) -> Option<&'a Arc<Gpu>> {
     // SAFETY: Probe stored a `Pin<KBox<Option<AsahiPlatformDriverData>>>` here, and the PM core
     // keeps the device bound for the duration of a callback.
-    let data = unsafe {
-        &*bindings::dev_get_drvdata(dev).cast::<Option<AsahiPlatformDriverData<'a>>>()
-    };
+    let data =
+        unsafe { &*bindings::dev_get_drvdata(dev).cast::<Option<AsahiPlatformDriverData<'a>>>() };
     data.as_ref()?.g16.as_ref()
 }
 
 /// Runs before any device suspends, so the GPU goes first and work still in flight can finish.
+#[cfg(not(test))]
 unsafe extern "C" fn sleep_prepare(dev: *mut bindings::device) -> core::ffi::c_int {
     // SAFETY: Reads a global flag word.
     if !unsafe { bindings::pm_suspend_via_firmware() } {
@@ -552,6 +651,7 @@ unsafe extern "C" fn sleep_prepare(dev: *mut bindings::device) -> core::ffi::c_i
 }
 
 /// Runs after every device resumed. Does nothing unless [`sleep_prepare`] closed publication.
+#[cfg(not(test))]
 unsafe extern "C" fn sleep_complete(dev: *mut bindings::device) {
     // SAFETY: Called by the PM core.
     if let Some(gpu) = unsafe { sleep_gpu(dev) } {
@@ -562,6 +662,7 @@ unsafe extern "C" fn sleep_complete(dev: *mut bindings::device) {
 /// Holds the GPU's attached power domain across `suspend_noirq` whenever firmware stays live
 /// past `suspend_noirq` (always in s2idle, and in firmware-driven sleep while a commit-time stop
 /// is armed).
+#[cfg(not(test))]
 unsafe extern "C" fn sleep_suspend_noirq(dev: *mut bindings::device) -> core::ffi::c_int {
     // SAFETY: Called by the PM core with a bound GPU device.
     let hold_firmware = unsafe { sleep_gpu(dev) }.is_some_and(|gpu| {
@@ -572,6 +673,7 @@ unsafe extern "C" fn sleep_suspend_noirq(dev: *mut bindings::device) -> core::ff
     unsafe { asahi_sleep_pd_suspend_noirq_hold(dev.cast(), hold_firmware) }
 }
 
+#[cfg(not(test))]
 static SLEEP_OPS: SleepOps = SleepOps(bindings::dev_pm_ops {
     prepare: Some(sleep_prepare),
     complete: Some(sleep_complete),
@@ -581,6 +683,7 @@ static SLEEP_OPS: SleepOps = SleepOps(bindings::dev_pm_ops {
     ..unsafe { core::mem::zeroed() }
 });
 
+#[cfg(not(test))]
 unsafe extern "C" fn sleep_post_suspend(dev: *mut bindings::device) {
     // SAFETY: Called by the PM notifier while `dev` is bound.
     if let Some(gpu) = unsafe { sleep_gpu(dev) } {
@@ -588,6 +691,7 @@ unsafe extern "C" fn sleep_post_suspend(dev: *mut bindings::device) {
     }
 }
 
+#[cfg(not(test))]
 pub(super) fn register_pm_notify(shared: &Shared) -> Result {
     // SAFETY: `dev` is the live GPU device; devm unregisters on unbind.
     kernel::error::to_result(unsafe {
@@ -596,6 +700,116 @@ pub(super) fn register_pm_notify(shared: &Shared) -> Result {
 }
 
 /// The G16 driver's sleep callbacks.
+#[cfg(not(test))]
 pub(super) fn ops() -> &'static bindings::dev_pm_ops {
     &SLEEP_OPS.0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn g15c_refuses_before_sleep_down() {
+        let cfg = include_str!("hw.rs")
+            .split_once("mod t6031 {")
+            .unwrap()
+            .1
+            .split_once("const CONFIG: Config = Config {")
+            .unwrap()
+            .1
+            .split_once("};")
+            .unwrap()
+            .0;
+        assert!(cfg.contains("deep_sleep: false,"));
+        assert!(cfg.contains("sleep_sram: None,"));
+        let (mut feed, mut domain, mut sram, mut token) = (0, 0, 0, 0);
+        let result = prepare(cfg.contains("deep_sleep: true,"), || {
+            feed += 1;
+            domain += 1;
+            sram += 1;
+            token += 1;
+            Ok(())
+        });
+        assert_eq!(result, Err(-16));
+        assert_eq!((feed, domain, sram, token), (0, 0, 0, 0));
+    }
+
+    #[test]
+    fn drain_timeout_is_a_veto() {
+        assert_eq!(prepare(true, || Err(EBUSY)), Err(EBUSY));
+    }
+
+    #[test]
+    fn abort_and_stop_are_distinct() {
+        assert_eq!(
+            completion(Some(false), false, false, false, false),
+            Wake::Abort
+        );
+        assert_eq!(
+            completion(Some(true), false, false, false, false),
+            Wake::Hold
+        );
+        assert_eq!(
+            completion(Some(true), true, false, false, false),
+            Wake::Restart(true)
+        );
+        assert_eq!(
+            completion(None, true, false, false, false),
+            Wake::Restart(false)
+        );
+        assert_eq!(
+            completion(None, true, false, false, true),
+            Wake::Restart(true)
+        );
+    }
+
+    #[test]
+    fn dark_reentry_keeps_the_original_save() {
+        assert_eq!(completion(Some(true), true, true, false, true), Wake::Dark);
+        assert_eq!(completion(None, false, true, true, true), Wake::Dark);
+        assert_eq!(
+            completion(None, false, false, true, true),
+            Wake::Restart(true)
+        );
+    }
+
+    #[test]
+    fn required_sram_precedes_run() {
+        let required = Sram::for_profile(0xffff, true);
+        assert_eq!(
+            restart(required, false, || unreachable!(), || panic!("RUN")),
+            Err(ENODATA)
+        );
+        assert_eq!(
+            restart(required, true, || Err(-5), || panic!("RUN")),
+            Err(-5)
+        );
+        let restored = core::cell::Cell::new(false);
+        let result = restart(
+            required,
+            true,
+            || {
+                restored.set(true);
+                Ok(())
+            },
+            || {
+                assert!(restored.get());
+                Err(-62)
+            },
+        );
+        assert_eq!(result, Err(-62));
+        assert!(restored.get());
+    }
+
+    #[test]
+    fn qualified_restart_and_boot_failure() {
+        let g15s = Sram::for_profile(0x6030, true);
+        assert_eq!(restart(g15s, true, || Err(-5), || Ok(())), Ok(()));
+        let no_sram = Sram::for_profile(0x8132, false);
+        assert_eq!(
+            restart(no_sram, true, || unreachable!(), || Err(-62)),
+            Err(-62)
+        );
+    }
 }

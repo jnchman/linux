@@ -194,9 +194,10 @@ static void dcp_hdmi_work(struct work_struct *work)
 	}
 
 next:
+	/* Keep an immediate pulse or new link queued during the RPC. */
 	if (poll)
-		mod_delayed_work(system_freezable_wq, &hdmi->work,
-				 msecs_to_jiffies(DCP_HDMI_SERVICE_PERIOD_MS));
+		queue_delayed_work(system_freezable_wq, &hdmi->work,
+				   msecs_to_jiffies(DCP_HDMI_SERVICE_PERIOD_MS));
 }
 
 static enum hrtimer_restart dcp_hdmi_pulse_timer(struct hrtimer *timer)

@@ -4,6 +4,7 @@
  * Copyright The Asahi Linux Contributors
  */
 
+#include <kunit/static_stub.h>
 #include <linux/delay.h>
 #include <linux/mfd/core.h>
 #include <linux/mfd/macsmc.h>
@@ -119,11 +120,22 @@ static int nvmem_cell_set_u8(struct nvmem_cell *cell, u8 val)
 static int macsmc_prepare_atomic(struct sys_off_data *data)
 {
 	struct macsmc_reboot *reboot = data->cb_data;
+	int ret;
 
-	dev_info(reboot->dev, "Preparing SMC for atomic mode\n");
+	ret = apple_smc_enter_atomic(reboot->smc);
+	if (ret)
+		dev_err(reboot->dev, "Failed to prepare SMC for shutdown (%d)\n", ret);
 
-	apple_smc_enter_atomic(reboot->smc);
 	return NOTIFY_OK;
+}
+
+static void macsmc_wait_for_shutdown(unsigned int attempts)
+{
+	if (IS_ENABLED(CONFIG_POWER_RESET_MACSMC_KUNIT_TEST))
+		KUNIT_STATIC_STUB_REDIRECT(macsmc_wait_for_shutdown, attempts);
+
+	while (attempts--)
+		mdelay(100);
 }
 
 static int macsmc_power_off(struct sys_off_data *data)
@@ -150,9 +162,8 @@ static int macsmc_power_off(struct sys_off_data *data)
 		dev_err(reboot->dev, "Failed to issue MBSE = off1 (power_off)\n");
 		return NOTIFY_OK;
 	}
-	for (i = 0; i < 50; i++)
-		mdelay(100);
-	WARN_ONCE(1, "Unable to power off system: off1 accepted, power still on after 5 s\n");
+	macsmc_wait_for_shutdown(50);
+	dev_err(reboot->dev, "Power still on 5 s after off1 was accepted\n");
 
 	return NOTIFY_OK;
 }
@@ -166,8 +177,8 @@ static int macsmc_restart(struct sys_off_data *data)
 	if (apple_smc_write_u32_atomic(reboot->smc, SMC_KEY(MBSE), SMC_KEY(phra)) < 0) {
 		dev_err(reboot->dev, "Failed to issue MBSE = phra (restart)\n");
 	} else {
-		mdelay(100);
-		WARN_ONCE(1, "Unable to restart system\n");
+		macsmc_wait_for_shutdown(1);
+		dev_err(reboot->dev, "Unable to restart system\n");
 	}
 
 	return NOTIFY_OK;
@@ -464,4 +475,44 @@ MODULE_AUTHOR("Hector Martin <marcan@marcan.st>");
 
 #if IS_ENABLED(CONFIG_POWER_RESET_MACSMC_KUNIT_TEST)
 #include "macsmc-reboot-test.c"
+
+static void macsmc_test_shutdown_wait(unsigned int attempts)
+{
+	struct kunit *test = kunit_get_current_test();
+	struct macsmc_reboot_test *ctx = test->priv;
+
+	KUNIT_EXPECT_EQ(test, attempts, ctx->smc_writes[0].val == SMC_KEY(off1) ? 50 : 1);
+}
+
+static void macsmc_test_shutdown_fallback(struct kunit *test)
+{
+	struct macsmc_reboot_test *ctx = macsmc_reboot_test_setup(test);
+	struct sys_off_data data = { .cb_data = &ctx->reboot };
+
+	test->priv = ctx;
+	kunit_activate_static_stub(test, apple_smc_write_atomic, macsmc_reboot_test_smc_write);
+	kunit_activate_static_stub(test, macsmc_wait_for_shutdown, macsmc_test_shutdown_wait);
+	kunit_warning_suppress(test) {
+		KUNIT_EXPECT_EQ(test, macsmc_restart(&data), NOTIFY_OK);
+		macsmc_reboot_test_expect_mbse(test, ctx, SMC_KEY(phra));
+		KUNIT_EXPECT_SUPPRESSED_WARNING_COUNT(test, 0);
+		ctx->nr_smc_writes = 0;
+		KUNIT_EXPECT_EQ(test, macsmc_power_off(&data), NOTIFY_OK);
+		macsmc_reboot_test_expect_mbse(test, ctx, SMC_KEY(off1));
+		KUNIT_EXPECT_SUPPRESSED_WARNING_COUNT(test, 0);
+	}
+	KUNIT_EXPECT_EQ(test, ctx->nr_nv_writes, 0);
+}
+
+static struct kunit_case macsmc_fallback_cases[] = {
+	KUNIT_CASE(macsmc_test_shutdown_fallback),
+	{}
+};
+
+static struct kunit_suite macsmc_fallback_suite = {
+	.name = "macsmc-fallback",
+	.test_cases = macsmc_fallback_cases,
+};
+
+kunit_test_suite(macsmc_fallback_suite);
 #endif

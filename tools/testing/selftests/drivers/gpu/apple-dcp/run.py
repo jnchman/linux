@@ -69,9 +69,15 @@ def main():
         ('lifecycle', 'desktop-modeset-unmap', desktop.modeset_unmap, ((),), ()),
         ('lifecycle', 'desktop-unknown-modeset-recovery', desktop.modeset_unknown, ((),), ()),
         ('display', 'panel-backlight-ramp', display.backlight, ((),), ()),
+        ('display', 'v27-edr-blank-restart', display.edr_blank_restart, ((),), ()),
+        ('display', 'v27-mini-led-settle', display.mini_led_settle, ((),), ()),
         ('display', 'panel-dac-words', display.dac_words, ((),), ()),
         ('display', 'panel-takeover-registration', desktop.brightness_takeover, ((),), ()),
         ('display', 'panel-brightness-commit', display.brightness_commit, ((),), ()),
+        ('display', 'v27-panel-brightness', desktop.v27_brightness,
+         (('errors',), ('sleep',), ('blank',), ('dpms',)), ()),
+        ('display', 'v27-edr-precision', display.v27_edr_precision,
+         (('low',), ('limit',), ('sweep',)), ()),
         ('display', 'camera-indicator-dpms', display.indicator_dpms, ((),), ()),
         ('display', 'camera-indicator-non-h17-desktop26', lambda r: display.indicator_non_h17(r, True), ((),), ('-Wno-unused-function',)),
         ('display', 'camera-indicator-non-h17-classic', lambda r: display.indicator_non_h17(r, False), ((),), ('-Wno-unused-function',)),
@@ -82,6 +88,7 @@ def main():
         ('display', 'desktop-brightness-notifications', desktop.brightness_notifications, ((),), ()),
         ('display', 'j616s-panel-identity', lambda r: j616s.identity(r, output), ((),), ('-Wno-unused-function', '-Wno-unused-const-variable')),
         ('display', 'desktop-adt-identity', desktop.adt_identity, ((),), ()),
+        ('display', 'v27-panel-edr-capability', desktop.panel_edr_capability, ((),), ()),
         ('display', 'desktop-identity-trace-budget', desktop.identity_trace_budget, ((),), ()),
         ('display', 'desktop-identity-keys', desktop.identity_keys, ((),), ('-Wno-unused-function',)),
         ('display', 'desktop-panel-identity', lambda r: desktop.panel_identity(r, output), ((),), ()),
@@ -110,6 +117,7 @@ def main():
         ('boot', 'v27-panel-handoff', boot.v27_panel_handoff, ((),), ()),
         ('boot', 't6041-v27-admission', boot.t6041_v27_admission, ((),), ()),
         ('boot', 't8122-dcpext-v27-admission', boot.t8122_dcpext_v27_admission, ((),), ()),
+        ('boot', 't6031-dcpext-v27-admission', boot.t6031_dcpext_v27_admission, ((),), ()),
         ('boot', 'v27-tag-translation', boot.v27_tag_translation, ((),), ()),
         ('edid', 'dpavserv-start', edid.startup, ((),), ()),
         ('edid', 'service-rebind', edid.rebind, ((),), ()),
@@ -118,6 +126,7 @@ def main():
         ('rate', 'parser-policy', lambda r: rate.policy(r)['unit'], ((),), ()),
         ('rate', 'publication-hpd', rate.hotplug, ((),), ()),
         ('rate', 'panel-dimensions', rate.panel_dimensions, ((),), ()),
+        ('rate', 'v27-panel-range-publication', rate.panel_range_publication, ((),), ()),
         ('rate', 'metadata-decoder', lambda r: rate.metadata(r, output), ((),), ('-Wno-sign-compare',)),
         ('rate', 'bounded-retry', rate.retry, ((),), ()),
         ('phy', 'pm-ownership', pm.ownership, ((),), ()),
@@ -150,9 +159,14 @@ def main():
         ('lifecycle', 'firmware-provider', lifecycle.firmware, ((),), ()),
         ('lifecycle', 'readiness', lifecycle.readiness, ((),), ()),
         ('lifecycle', 'vrr-rejection', lifecycle.vrr, ((),), ()),
+        ('lifecycle', 'v27-adaptive-result', lifecycle.adaptive_result, ((),), ()),
         ('lifecycle', 'power-reply', lifecycle.power_reply, ((),), ()),
         ('lifecycle', 'dispatcher-scope', lifecycle.dispatcher, ((),), ()),
     ]
+    tests.append(('display', 'hdmi-frl-service', display.hdmi_converter, ((),), ()))
+    tests.append(('display', 'hdmi-bt2020-catalog', display.hdmi_colors, ((),), ()))
+    tests.append(('audio', 'hdmi-audio-rates', audio.hdmi_audio_rates, ((),), ()))
+    tests.append(('edid', 'hdmi-forum-edid', edid.hdmi_extensions, ((),), ()))
     transaction_tests = transaction.controls(root) + accounting.controls(root)
     tests.extend(('lifecycle', name, lambda r, u=unit: u, cases, flags)
                  for name, unit, cases, flags in transaction_tests)

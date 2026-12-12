@@ -331,6 +331,98 @@ static void facts(void)
 }
 #endif
 
+#ifndef TEST_BASELINE
+/* Follow S_FMT through the session parameters to the firmware Start image. */
+static void check_hevc_start(struct ave_ctx *ctx, bool ten)
+{
+	struct vb2_queue *q = &ctx->fh.m2m_ctx[1];
+	unsigned int n = 16, planes = 0, bytes;
+	struct ave_params *p = &ctx->sess->p;
+	u32 profile = ten ? 2 : 1;
+
+	assert(ctx->src_fmt.num_planes == 1);
+	assert(!ave_queue_setup(q, &n, &planes, &bytes, NULL));
+	assert(planes == 1 && bytes == (ten ? 24883200U : 12441600U));
+	assert(n == (ten ? 8U : 16U));
+	q->count = n;
+	n = 1;
+	assert(ave_queue_setup(q, &n, &planes, &bytes, NULL) == -ENOMEM);
+	q->count = 0;
+
+	memset(ctx->sess, 0, sizeof(*ctx->sess));
+	assert(!ave_sess_params(ctx, p));
+	assert(!p->gen19 && p->sample_bytes == profile);
+	assert(p->stride == 3840 * profile);
+	start(ctx);
+	assert(get_unaligned_le32(wire + 0x37c0) == (ten ? 10U : 8U));
+	assert(get_unaligned_le32(wire + 0x3a38) == profile);
+	assert(get_unaligned_le32(wire + 0x6508) == profile);
+	assert(wire[0x3a3d] == !ten && wire[0x650d] == !ten);
+	assert(wire[0x3a3e] == 1 && wire[0x650e] == 1);
+	assert(wire[0x3a62] == !ten && wire[0x6532] == !ten);
+	assert(get_unaligned_le32(wire + 0x66dc) == (ten ? 2U : 0U));
+	assert(get_unaligned_le32(wire + 0x66e0) == (ten ? 2U : 0U));
+	ave_sess_free_bufs(ctx->ave, ctx->sess);
+}
+
+static void negotiate_main10(void)
+{
+	const struct ave_variant soc = { .device_type = 19, .lfs_ref_scale = 2 };
+	struct ave_dev dev = { .variant = &soc, .layout = &ave_layout_26b123 };
+	struct ave_session session = {};
+	struct ave_ctx ctx = {
+		.ave = &dev, .sess = &session, .bitrate = 8000000, .b_frames = 3,
+		.hevc_max_qp = 51,
+	};
+	struct file file = { .ctx = &ctx };
+	struct v4l2_ctrl ctrl = { .handler = &ctx.hdl, .id = V4L2_CID_MPEG_VIDEO_HEVC_PROFILE };
+	struct v4l2_format cap = { .type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE };
+	struct v4l2_format out = { .type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE };
+	struct v4l2_pix_format_mplane *raw = &out.fmt.pix_mp;
+	struct ave_params p = {};
+
+	ave_reset_fmts(&ctx);
+	ctx.hevc_profile_ctrl = &ctrl;
+	ctx.fh.m2m_ctx[1] = (struct vb2_queue){ .priv = &ctx, .type = out.type };
+	cap.fmt.pix_mp = ctx.dst_fmt;
+	cap.fmt.pix_mp.pixelformat = V4L2_PIX_FMT_HEVC;
+	assert(!ave_s_fmt_cap(&file, NULL, &cap));
+	raw->width = 3840;
+	raw->height = 2160;
+	raw->pixelformat = V4L2_PIX_FMT_P010;
+	assert(!ave_s_fmt_out(&file, NULL, &out));
+	assert(ctrl.val == V4L2_MPEG_VIDEO_HEVC_PROFILE_MAIN_10 && ctx.hevc_profile_auto);
+	check_hevc_start(&ctx, true);
+	raw->pixelformat = V4L2_PIX_FMT_NV12;
+	raw->plane_fmt[0].bytesperline = 0;
+	assert(!ave_s_fmt_out(&file, NULL, &out));
+	assert(ctrl.val == V4L2_MPEG_VIDEO_HEVC_PROFILE_MAIN && !ctx.hevc_profile_auto);
+	check_hevc_start(&ctx, false);
+
+	assert(!v4l2_ctrl_s_ctrl(&ctrl, V4L2_MPEG_VIDEO_HEVC_PROFILE_MAIN_10));
+	assert(ave_sess_params(&ctx, &p) == -EINVAL);
+	raw->pixelformat = V4L2_PIX_FMT_P010;
+	assert(!ave_s_fmt_out(&file, NULL, &out));
+	assert(!v4l2_ctrl_s_ctrl(&ctrl, V4L2_MPEG_VIDEO_HEVC_PROFILE_MAIN));
+	assert(ave_sess_params(&ctx, &p) == -EINVAL);
+	assert(!ave_s_fmt_out(&file, NULL, &out));
+	cap.fmt.pix_mp.pixelformat = V4L2_PIX_FMT_H264;
+	ctx.fh.m2m_ctx[1].count = 1;
+	assert(ave_s_fmt_cap(&file, NULL, &cap) == -EBUSY);
+	assert(ctx.src_fmt.pixelformat == V4L2_PIX_FMT_P010);
+	assert(ctx.dst_fmt.pixelformat == V4L2_PIX_FMT_HEVC);
+	ctx.fh.m2m_ctx[1].count = 0;
+	assert(!ave_s_fmt_cap(&file, NULL, &cap));
+	assert(ctx.src_fmt.pixelformat == V4L2_PIX_FMT_NV12);
+	assert(ctrl.val == V4L2_MPEG_VIDEO_HEVC_PROFILE_MAIN);
+	assert(!ave_s_fmt_out(&file, NULL, &out));
+	assert(raw->pixelformat == V4L2_PIX_FMT_NV12);
+	dev.layout = NULL;
+	assert(!ave_raw_fmt_ok(&dev, V4L2_PIX_FMT_HEVC, V4L2_PIX_FMT_P010));
+	puts("ok: 26B123 S_FMT, HEVC profile, 4K budget and Start depth");
+}
+#endif
+
 int main(int argc, char **argv)
 {
 	struct ave_dev dev = {
@@ -463,5 +555,8 @@ int main(int argc, char **argv)
 		}
 	assert(alloc_count == free_count);
 	puts("ok: J700 builder and allocation alignment matrix");
+#ifndef TEST_BASELINE
+	negotiate_main10();
+#endif
 	return 0;
 }

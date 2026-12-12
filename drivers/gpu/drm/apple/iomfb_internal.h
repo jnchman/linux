@@ -99,6 +99,10 @@ typedef void (*dcp_callback_t)(struct apple_dcp *, void *, void *);
 		return true;                                                  \
 	}
 
+bool iomfb_modeset_current(struct apple_dcp *dcp, u64 generation);
+int iomfb_post_mode(struct apple_dcp *dcp, u64 generation,
+		    const struct dcp_method_entry *method, const struct iomfb_property *hint);
+
 /* Call a DCP function given by a tag */
 int dcp_push_oob_concurrent(struct apple_dcp *dcp, const struct dcp_method_entry *call,
 			    u32 in_len, u32 out_len, void *data, dcp_callback_t cb,

@@ -33,7 +33,14 @@ static void init(void)
 	test_dart_map_tbl = NULL;
 	irq_waits = 0;
 	irq_wait_max = 0;
-	map_fail = ctrl_sticky = stopped_for_sleep = false;
+	map_fail = false;
+	ctrl_sticky = false;
+	ensure_error = 0;
+	open_error = 0;
+	get_error = 0;
+	gets = 0;
+	restores = 0;
+	last_resumed = NULL;
 	stop_seen = power_seen = dma_alloc_fail = dma_attach_fail = dma_map_fail = false;
 	mapping_frees = mapping_unmaps = mapping_detaches = 0;
 	submit_result = 0;
@@ -185,7 +192,7 @@ static void sleep_guarantees(void)
 	ave.fw_state = AVE_FW_RUNNING;
 	halt_result = -ETIMEDOUT;
 	assert(ave_suspend(&dev) == -EBUSY);
-	assert(suspends == 1 && resumes == 1 && stopped_for_sleep);
+	assert(suspends == 1 && resumes == 1);
 	assert(ave.fw_state == AVE_FW_BROKEN && !ave.recovery_count);
 	assert(ave_suspend(&dev) == -EBUSY && halts == 1);
 	assert(suspends == 2 && resumes == 2);
@@ -1248,6 +1255,75 @@ static void dual_engine_independent_pm(void)
 	assert(!ave_dart_audit(&ave, "dual-ave0-start"));
 	assert(!ave_dart_audit(&ave1, "dual-ave1-start"));
 
+	/* Match client and slot IDs, with independent queues and backing. */
+	{
+		struct ave_reply reply = {
+			.op = AVE_OP_PROCESS, .client = 1, .bytes = 0x50,
+			.subtype = test_layout.process_subtype,
+		};
+		struct ave_slot *first = &ctx[0].sess->slot[0];
+		struct ave_slot *second = &ctx1.sess->slot[0];
+		struct apr_dev apr = { .m2m_dev = &apr };
+		struct device peer = { .drvdata = &apr, .resume_error = -EIO };
+		u8 guard[] = { 0x5a, 0xa5 };
+		u8 desc[APR_ENCODE_DESC_BYTES] = { 0x37 };
+		u8 ring[2 * APR_ENCODE_DESC_BYTES] = {};
+
+		ctx[0].sess->client = 1;
+		ctx[0].sess->busy = 1;
+		first->busy = true;
+		first->issue_gen = 2;
+		first->coded.cpu = &guard[0];
+		second->coded.cpu = &guard[1];
+		assert(apr_resume(&peer) == -EIO && !resumes);
+		assert(dev.refs == 2 && dev1.refs == 1);
+
+		peer.resume_error = 0;
+		assert(!apr_resume(&peer) && resumes == 1 && last_resumed == &apr);
+		apr_ring_write(ring, sizeof(ring), 0, desc, sizeof(desc));
+		assert(!apr_ring_tail_valid(0, sizeof(desc) + 1, sizeof(desc), sizeof(ring)));
+		assert(!apr_ring_passed(0, sizeof(desc), 0, sizeof(ring)));
+
+		/* An undrained slot on ave0 cannot consume either completion. */
+		mutex_lock(&ave.hw_lock);
+		ave_sess_reply(&ave, &reply);
+		assert(first->busy && !ctx[0].ready && second->busy);
+		mutex_unlock(&ave.hw_lock);
+		mutex_lock(&ave1.hw_lock);
+		reply.client++;
+		ave_sess_reply(&ave1, &reply);
+		assert(second->busy && !ctx1.ready);
+		reply.client--;
+		ave_sess_reply(&ave1, &reply);
+		ave_sess_reply(&ave1, &reply);
+		assert(ctx1.ready == 1 && second->done && first->busy);
+		mutex_unlock(&ave1.hw_lock);
+
+		/* Retire APR between the two AVE completions. */
+		assert(apr_ring_tail_valid(0, sizeof(desc), sizeof(desc), sizeof(ring)));
+		assert(apr_ring_passed(0, sizeof(desc), sizeof(desc), sizeof(ring)));
+		assert(!memcmp(desc, ring, sizeof(desc)) && first->busy);
+		mutex_lock(&ave.hw_lock);
+		first->drained_gen = 1;
+		ave_sess_reply(&ave, &reply);
+		assert(ctx[0].ready == 1 && first->done && ctx1.ready == 1);
+		mutex_unlock(&ave.hw_lock);
+		assert(*(u8 *)first->coded.cpu == 0x5a && *(u8 *)second->coded.cpu == 0xa5);
+		first->coded.cpu = NULL;
+		second->coded.cpu = NULL;
+
+		/* Reissue on ave1 before STREAMOFF and a wedge on ave0. */
+		second->done = false;
+		second->busy = true;
+		second->drained_gen = 1;
+		second->issue_gen = 2;
+		ctx1.sess->busy = 1;
+		ctx1.ready = 0;
+		ctx1.sess->done_count = 0;
+		ave_stop_streaming(&m2m[0].src);
+		assert(dev.refs == 1 && dev1.refs == 1 && second->busy && !freed);
+	}
+
 	/* Wedge, tear down, runtime-suspend and power-cycle ave0. */
 	assert(!ave_inject_wedge(&ave, 1));
 	assert(ave.fw_state == AVE_FW_BROKEN);
@@ -1295,6 +1371,65 @@ static void dual_engine_independent_pm(void)
 	mutex_unlock(&ave1.hw_lock);
 	assert(!ave1.failed_sessions && freed == 3);
 	test_dart_map_tbl = NULL;
+}
+
+/* Exercise the real suspend and lazy reopen path with both sessions live. */
+static void dual_session_reopen(void)
+{
+	struct ave_ctx third = { .ave = &ave };
+	struct ave_session extra = {};
+	struct vb2_v4l2_buffer src = {};
+
+	init();
+	owners();
+	ctx[0].poll_work.scheduled = true;
+	ctx[1].poll_work.scheduled = true;
+	assert(!ave_suspend(&dev));
+	assert(!ave.sessions[0] && !ave.sessions[1]);
+	assert(ctx[0].sess->resume && ctx[1].sess->resume);
+	assert(!ctx[0].poll_work.scheduled && !ctx[1].poll_work.scheduled);
+	assert(!ave_resume(&dev) && dev.refs == 2);
+
+	submit_ctx = &ctx[0];
+	ensure_error = -EAGAIN;
+	get_error = -EIO;
+	assert(ave_session_reopen(&ctx[0]) == -EIO);
+	assert(dev.refs == 2 && restores == 1 && gets == 1);
+	assert(ctx[0].sess->resume && !ave.sessions[0]);
+	get_error = 0;
+	assert(ave_session_reopen(&ctx[0]) == -EAGAIN);
+	assert(dev.refs == 2 && gets == AVE_RESTART_TRIES);
+	assert(ctx[0].sess->resume && !ave.sessions[0]);
+	ensure_error = 0;
+	assert(!ave_session_reopen(&ctx[0]));
+	assert(!ctx[0].sess->resume && ave.sessions[0] == &ctx[0]);
+
+	/* A failed second Open must leave the first session attached. */
+	submit_ctx = &ctx[1];
+	open_error = -ENOMEM;
+	assert(ave_session_reopen(&ctx[1]) == -ENOMEM);
+	assert(ctx[1].sess->resume && !ave.sessions[1]);
+	assert(ave.sessions[0] == &ctx[0] && dev.refs == 2 && !freed);
+	open_error = 0;
+	assert(!ave_session_reopen(&ctx[1]));
+	assert(!ctx[1].sess->resume && ave.sessions[1] == &ctx[1]);
+	third.sess = &extra;
+	assert(ave_session_reopen(&third) == -EBUSY);
+
+	ctx[0].sess->slot[0].src = &src;
+	ave_stop_streaming(&m2m[0].src);
+	ave_stop_streaming(&m2m[0].dst);
+	assert(src.completions == 1 && src.state == VB2_BUF_STATE_ERROR);
+	assert(!ctx[0].sess && dev.refs == 1 && !freed && !ctx[1].failed);
+	assert(ave.sessions[1] == &ctx[1] && ave.fw_state == AVE_FW_RUNNING);
+	ave_session_end(&ctx[1]);
+	assert(!dev.refs && !freed);
+	stop_seen = true;
+	power_seen = true;
+	mutex_lock(&ave.hw_lock);
+	ave_sess_reap(&ave);
+	mutex_unlock(&ave.hw_lock);
+	assert(freed == 2);
 }
 
 static void build_9003_reply(u8 *msg, u16 op, u64 client, u32 subtype, u32 status)
@@ -1571,9 +1706,10 @@ int main(void)
 #ifdef TEST_AVE_DUAL_ENGINE
 	dart_stream_audit();
 	t6031_strict_dart_audit();
+	dual_session_reopen();
 	dual_engine_independent_pm();
 	t6031_reply_freshness();
-	puts("ok: strict T6031 DART audit, dual-engine independent PM, reply freshness");
+	puts("ok: strict T6031 DART audit, dual-session reopen, AVE/APR PM, reply freshness");
 #endif
 	puts("ok: recovery ownership, queues, quarantine, reset proof, rate limit, "
 	     "PM rollback, DATA, IPC deadline and interrupt wait, MMAP/dma-buf release ordering, "

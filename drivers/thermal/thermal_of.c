@@ -367,6 +367,27 @@ static void thermal_of_zone_unregister(struct thermal_zone_device *tz)
 	thermal_zone_device_unregister(tz);
 }
 
+static int thermal_of_fix_trips(struct thermal_trip *trips, int ntrips,
+				const struct thermal_trip *expected, int count)
+{
+	int i;
+
+	if (ntrips != count)
+		return -EINVAL;
+
+	for (i = 0; i < count; i++) {
+		if (trips[i].type != expected[i].type ||
+		    trips[i].temperature != expected[i].temperature ||
+		    trips[i].hysteresis != expected[i].hysteresis)
+			return -EINVAL;
+
+		/* Retain the OF node used to match cooling maps. */
+		trips[i].flags &= ~THERMAL_TRIP_FLAG_RW;
+	}
+
+	return 0;
+}
+
 /**
  * thermal_of_zone_register - Register a thermal zone with device node
  * sensor
@@ -381,14 +402,18 @@ static void thermal_of_zone_unregister(struct thermal_zone_device *tz)
  * @id: An integer as sensor identifier
  * @data: A private data to be stored in the thermal zone dedicated private area
  * @ops: A set of thermal sensor ops
+ * @expected: Required read-only trips in DT order, or NULL for ordinary OF trips
+ * @count: Number of entries in @expected
  *
  * Return: a valid thermal zone structure pointer on success.
  *	- EINVAL: if the device tree thermal description is malformed
  *	- ENOMEM: if one structure can not be allocated
  *	- Other negative errors are returned by the underlying called functions
  */
-static struct thermal_zone_device *thermal_of_zone_register(struct device_node *sensor, int id, void *data,
-							    const struct thermal_zone_device_ops *ops)
+static struct thermal_zone_device *
+thermal_of_zone_register(struct device_node *sensor, int id, void *data,
+			 const struct thermal_zone_device_ops *ops,
+			 const struct thermal_trip *expected, int count)
 {
 	struct thermal_zone_device_ops of_ops = *ops;
 	struct thermal_zone_device *tz;
@@ -412,6 +437,12 @@ static struct thermal_zone_device *thermal_of_zone_register(struct device_node *
 		pr_err("Failed to parse trip points for %pOFP id=%d\n", sensor, id);
 		ret = PTR_ERR(trips);
 		goto out_of_node_put;
+	}
+
+	if (expected) {
+		ret = thermal_of_fix_trips(trips, ntrips, expected, count);
+		if (ret)
+			goto out_kfree_trips;
 	}
 
 	if (!trips)
@@ -481,18 +512,10 @@ static int devm_thermal_of_zone_match(struct device *dev, void *res,
 	return *r == data;
 }
 
-/**
- * devm_thermal_of_zone_register - register a thermal tied with the sensor life cycle
- *
- * This function is the device version of the thermal_of_zone_register() function.
- *
- * @dev: a device structure pointer to sensor to be tied with the thermal zone OF life cycle
- * @sensor_id: the sensor identifier
- * @data: a pointer to a private data to be stored in the thermal zone 'devdata' field
- * @ops: a pointer to the ops structure associated with the sensor
- */
-struct thermal_zone_device *devm_thermal_of_zone_register(struct device *dev, int sensor_id, void *data,
-							  const struct thermal_zone_device_ops *ops)
+static struct thermal_zone_device *
+__devm_thermal_of_zone_register(struct device *dev, int sensor_id, void *data,
+				const struct thermal_zone_device_ops *ops,
+				const struct thermal_trip *expected, int count)
 {
 	struct thermal_zone_device **ptr, *tzd;
 
@@ -501,7 +524,7 @@ struct thermal_zone_device *devm_thermal_of_zone_register(struct device *dev, in
 	if (!ptr)
 		return ERR_PTR(-ENOMEM);
 
-	tzd = thermal_of_zone_register(dev->of_node, sensor_id, data, ops);
+	tzd = thermal_of_zone_register(dev->of_node, sensor_id, data, ops, expected, count);
 	if (IS_ERR(tzd)) {
 		devres_free(ptr);
 		return tzd;
@@ -512,7 +535,51 @@ struct thermal_zone_device *devm_thermal_of_zone_register(struct device *dev, in
 
 	return tzd;
 }
+
+/**
+ * devm_thermal_of_zone_register - register a thermal tied with the sensor life cycle
+ *
+ * This function is the device version of the thermal_of_zone_register() function.
+ *
+ * @dev: a device structure pointer to sensor to be tied with the thermal zone OF life cycle
+ * @sensor_id: the sensor identifier
+ * @data: a pointer to a private data to be stored in the thermal zone 'devdata' field
+ * @ops: a pointer to the ops structure associated with the sensor
+ */
+struct thermal_zone_device *
+devm_thermal_of_zone_register(struct device *dev, int sensor_id, void *data,
+			      const struct thermal_zone_device_ops *ops)
+{
+	return __devm_thermal_of_zone_register(dev, sensor_id, data, ops, NULL, 0);
+}
 EXPORT_SYMBOL_GPL(devm_thermal_of_zone_register);
+
+/**
+ * devm_thermal_of_zone_register_fixed_trips - register a zone with immutable trips
+ * @dev: Sensor device managing the zone lifetime
+ * @id: Sensor identifier
+ * @data: Private data for the sensor callbacks
+ * @ops: Thermal sensor operations
+ * @expected: Required trip types, temperatures and hysteresis values in DT order
+ * @count: Number of entries in @expected
+ *
+ * Validate all trips before exposing the zone or sampling the sensor. The
+ * expected array is only needed during registration.
+ *
+ * Return: The enabled zone, or an error pointer. A missing or mismatched
+ * trip table returns -EINVAL.
+ */
+struct thermal_zone_device *
+devm_thermal_of_zone_register_fixed_trips(struct device *dev, int id, void *data,
+					  const struct thermal_zone_device_ops *ops,
+					  const struct thermal_trip *expected, int count)
+{
+	if (!expected || count <= 0)
+		return ERR_PTR(-EINVAL);
+
+	return __devm_thermal_of_zone_register(dev, id, data, ops, expected, count);
+}
+EXPORT_SYMBOL_GPL(devm_thermal_of_zone_register_fixed_trips);
 
 /**
  * devm_thermal_of_zone_unregister - Resource managed version of

@@ -56,10 +56,35 @@ def check_pm_ops_wiring(src: str) -> None:
             sys.exit(1)
 
 
+def t6031_vectors(src: str) -> str:
+    dt = ROOT / "arch/arm64/boot/dts/apple"
+    gp = (dt / "t6031-die0.dtsi").read_text().split("pcie0: pcie@", 1)[1].split("iommu-map", 1)[0]
+    usb = (dt / "t6031-usb4.dtsi").read_text()
+    assert '"apple,t6031-pcie", "apple,t6020-pcie"' in gp
+    assert 'apple,msi-vector-base' not in gp
+    assert '"apple,t6031-pcie"' not in src
+    assert re.search(r'"apple,t6020-pcie",\s*\.data = &t602x_hw', src)
+    hw = src.split('static const struct hw_info t602x_hw = {', 1)[1].split('};', 1)[0]
+    assert '.s2r_noirq' not in hw and '.tunneled' not in hw
+    assert re.search(r'\.port_msimap\s*= PORT_T602X_MSIMAP,', hw)
+    ranges = r'msi-ranges = <&aic AIC_IRQ 0 (\d+) IRQ_TYPE_EDGE_RISING (\d+)>;'
+    assert re.findall(ranges, gp) == [('1854', '32')]
+    slices = []
+    for i in range(3):
+        node = usb.split(f'usb4_{i}_pcie: pcie@', 1)[1].split('iommu-map', 1)[0]
+        assert '"apple,t8122-pciec", "apple,t8103-pciec"' in node
+        irq, count = re.search(ranges, node).groups()
+        base = re.search(r'apple,msi-vector-base = <(\d+)>;', node).group(1)
+        slices.append(f'{{ {base}, {irq}, {count} }}')
+    return ', '.join(slices)
+
+
 def build_production(src: str) -> str:
     fns = [
         "apple_pcie_s2r_reinit",
         "apple_pcie_hib_save",
+        "apple_pcie_tunnel_restore_irq_hw",
+        "apple_pcie_hib_rid2sid",
         "apple_pcie_hib_restore_noirq",
         "apple_pcie_hib_resume",
         "apple_pcie_resume",
@@ -83,6 +108,15 @@ FIXTURE = r'''
 
 typedef uint32_t u32;
 
+#include "pcie-apple-t8122.h"
+#define BIT(n) (1U << (n))
+#define GENMASK(hi, lo) ((~0U >> (31 - (hi))) & (~0U << (lo)))
+#define FIELD_PREP(mask, value) ((value) & (mask))
+#define lower_32_bits(v) ((u32)(v))
+#define DOORBELL_ADDR 0xfee00000
+#define ilog2(n) (31 - __builtin_clz(n))
+#define test_bit(i, map) ((map)[0] & (1UL << (i)))
+/* MSI_REGS */
 #define PORT_INTMSK 0x104
 #define PORT_INTSTAT 0x100
 #define PORT_LINKSTS 0x208
@@ -165,12 +199,16 @@ struct pci_host_bridge {
 };
 
 struct hw_info {
+	u32 port_msiaddr, port_msiaddr_hi, port_msimap;
+	bool msimap_by_vector;
 	bool tunneled;
 	bool root_bus_only;
 	bool s2r_noirq;
 };
 
 struct apple_pcie_port {
+	struct apple_pcie *pcie;
+	u32 vectors[32];
 	struct list_head entry;
 	struct device_node *np;
 	int idx;
@@ -202,6 +240,8 @@ struct apple_pcie_hib_fn {
 };
 
 struct apple_pcie {
+	int nvecs;
+	u32 msi_vector_base;
 	struct device *dev;
 	const struct hw_info *hw;
 	struct pci_host_bridge *bridge;
@@ -272,6 +312,13 @@ static void apple_pcie_port_writel(struct apple_pcie_port *port, u32 val, u32 of
 		port->reg_intmsk = val;
 	else if (off == PORT_INTSTAT)
 		port->reg_intstat = val;
+	else if (off == PORT_MSICFG)
+		port->tunnel_irq_hw_calls++;
+	else if (off >= PORT_T602X_MSIMAP && off < PORT_T602X_MSIMAP + 128)
+		port->vectors[(off - PORT_T602X_MSIMAP) / 4] = val;
+	else
+		assert(off == PORT_LINKCMDSTS || off == PORT_T602X_MSIADDR ||
+		       off == PORT_T602X_MSIADDR_HI || off == PORT_MSIBASE);
 }
 
 static void apple_pcie_port_disable_irq(struct apple_pcie_port *port)
@@ -286,21 +333,12 @@ static void apple_pcie_port_enable_irq(struct apple_pcie_port *port)
 	port->enable_irq_calls++;
 }
 
-static void apple_pcie_tunnel_restore_irq_hw(struct apple_pcie_port *port)
+static u32 apple_pcie_rid2sid_write(struct apple_pcie_port *port, int i, u32 val)
 {
-	port->reg_intmsk = ~0U;
-	port->tunnel_irq_hw_calls++;
-}
-
-static void apple_pcie_hib_rid2sid(struct apple_pcie *pcie, struct apple_pcie_port *port)
-{
-	int i;
-
-	(void)pcie;
-	for (i = 0; i < port->sid_map_sz; i++)
-		port->hw_rid2sid[i] = (port->sid_map[0] & (1UL << i)) ?
-				      port->saved_rid2sid[i] : 0;
-	port->rid2sid_calls++;
+	assert(port->pcie->lock.locked && port->irq_disabled);
+	if (!i)
+		port->rid2sid_calls++;
+	return port->hw_rid2sid[i] = val;
 }
 
 static int apple_pcie_hib_port_up(struct apple_pcie *pcie, struct apple_pcie_port *port)
@@ -411,7 +449,11 @@ static void init_host(struct apple_pcie *pcie, struct device *dev,
 	bridge->bus = &g_root_bus;
 	bridge->priv = pcie;
 	pcie->dev = dev;
+	if (!hw->port_msiaddr)
+		hw->port_msiaddr = PORT_T602X_MSIADDR;
 	pcie->hw = hw;
+	pcie->nvecs = 32;
+	port->pcie = pcie;
 	pcie->bridge = bridge;
 	INIT_LIST_HEAD(&pcie->ports);
 	INIT_LIST_HEAD(&pcie->hib_fns);
@@ -426,8 +468,67 @@ static void init_host(struct apple_pcie *pcie, struct device *dev,
 	g_pcie = pcie;
 }
 
+static void t6031_partial_restore(void)
+{
+	const struct { unsigned int base, irq, count; } slices[] = { /* TUNNEL_SLICES */ };
+	struct hw_info hw = {
+		.port_msiaddr = PORT_T602X_MSIADDR,
+		.port_msiaddr_hi = PORT_T602X_MSIADDR_HI,
+		.port_msimap = PORT_T602X_MSIMAP,
+	};
+	struct apple_pcie pcie;
+	struct device dev;
+	struct pci_host_bridge bridge;
+	struct apple_pcie_port port, lost;
+	struct device_node np;
+
+	for (int i = 0; i < 3; i++) {
+		unsigned int irq = slices[i].irq, n = slices[i].count;
+		unsigned int base = slices[i].base;
+
+		assert(!apple_pciec_msi_slice(true, base, 32 * (i + 1), 1854, &irq, &n));
+		assert(apple_pciec_msi_slice(true, 0, base, 1854, &irq, &n) < 0);
+		irq = 1854;
+		assert(apple_pciec_msi_slice(true, base, base, 1854, &irq, &n) < 0);
+	}
+
+	reset_globals();
+	init_host(&pcie, &dev, &hw, &bridge, &port, &np);
+	lost = port;
+	lost.idx = 1;
+	list_add_tail(&lost.entry, &pcie.ports);
+	assert(!apple_pcie_freeze_noirq(&dev));
+	/* Synthetic disconnected port, as in apple_pcie_disconnect_failed_t8122_ports(). */
+	lost.sleep_clock_failed = true;
+	lost.hib_link_up = false;
+	lost.hib_cold = false;
+	lost.reg_linksts = 0;
+	port.hw_rid2sid[0] = lost.hw_rid2sid[0] = 0;
+	assert(!apple_pcie_restore_noirq(&dev));
+	assert(!apple_pcie_restore(&dev));
+	assert(port.hw_rid2sid[0] == 0x101 && !port.irq_disabled);
+	for (unsigned int i = 0; i < 32; i++) {
+		assert(port.vectors[i] == (PORT_MSIMAP_ENABLE | i));
+		assert(!lost.vectors[i]);
+	}
+	assert(lost.irq_disabled && !lost.rid2sid_calls && !lost.tunnel_irq_hw_calls);
+	assert(!port.port_up_calls && !lost.port_up_calls && !g_restore_order_idx);
+	assert(!apple_pcie_restore(&dev) && port.enable_irq_calls == 1);
+
+	/* A veto after save must not cycle PWREN/PERST on the GP host. */
+	init_host(&pcie, &dev, &hw, &bridge, &port, &np);
+	apple_pcie_hib_save(&pcie);
+	port.reg_linksts = 0;
+	apple_pcie_hib_restore_noirq(&pcie, "S2R", true);
+	assert(!apple_pcie_resume(&dev));
+	apple_pcie_hib_free_fns(&pcie);
+	assert(!port.port_up_calls && !port.rid2sid_calls && !port.tunnel_irq_hw_calls);
+	assert(!port.irq_disabled && !g_restore_order_idx);
+}
+
 int main(void)
 {
+	t6031_partial_restore();
 	struct apple_pcie pcie;
 	struct device dev;
 	struct pci_host_bridge bridge;
@@ -563,6 +664,11 @@ def apply_mutation(src: str, mutation: str | None) -> str:
         old = "\t\t\tif (!require_fw_resume)\n\t\t\t\tapple_pcie_tunnel_restore_irq_hw(port);"
         assert old in src
         return src.replace(old, "", 1)
+    if mutation == "gp-overlap":
+        return src.replace("PORT_MSIMAP_TARGET, pcie->msi_vector_base + i",
+                           "PORT_MSIMAP_TARGET, pcie->msi_vector_base + i + 32")
+    if mutation == "ignore-clock-failure":
+        return src.replace("if (port->sleep_clock_failed)", "if (false)")
     raise ValueError(f"unknown mutation: {mutation}")
 
 
@@ -575,12 +681,17 @@ def main() -> int:
     check_pm_ops_wiring(src)
 
     code = FIXTURE.replace("/* PRODUCTION_CODE */", build_production(src))
+    regs = re.findall(r'^#define\s+PORT_(?:LINKCMDSTS|MSI(?:BASE|CFG(?:_EN|_L2MSINUM_SHIFT)?|'
+                      r'MAP_(?:ENABLE|TARGET))|T602X_MSI(?:ADDR(?:_HI)?|MAP))\s+[^\n]+', src, re.M)
+    code = code.replace("/* MSI_REGS */", "\n".join(regs))
+    code = code.replace("/* TUNNEL_SLICES */", t6031_vectors(src))
     with tempfile.TemporaryDirectory() as td:
         c_path = Path(td) / "test.c"
         bin_path = Path(td) / "test"
         c_path.write_text(code)
         cc = subprocess.run(
-            ["cc", "-O2", "-Wall", "-Werror", "-Wno-unused-function", str(c_path), "-o", str(bin_path)],
+            ["cc", "-I", str(ROOT / "drivers/pci/controller"), "-O2", "-Wall",
+             "-Werror", "-Wno-unused-function", str(c_path), "-o", str(bin_path)],
             capture_output=True,
             text=True,
         )

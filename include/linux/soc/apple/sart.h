@@ -31,7 +31,11 @@ void apple_sart_restore_early(struct apple_sart *sart);
 void apple_sart_restore(struct apple_sart *sart);
 
 /*
- * Adds the region [paddr, paddr+size] to the DMA allow list.
+ * Adds the region [paddr, paddr+size) to the DMA allow list.
+ *
+ * If programming fails, -EAGAIN means rollback was confirmed. On -EIO
+ * rollback could not be confirmed and the caller must retain the backing
+ * buffer until apple_sart_remove_allowed_region() succeeds.
  *
  * @sart: SART reference
  * @paddr: Start address of the region to be used for DMA
@@ -41,10 +45,11 @@ int apple_sart_add_allowed_region(struct apple_sart *sart, phys_addr_t paddr,
 				  size_t size);
 
 /*
- * Removes the region [paddr, paddr+size] from the DMA allow list.
+ * Removes one grant for the region [paddr, paddr+size) from the DMA allow list.
  *
- * Note that exact same paddr and size used for apple_sart_add_allowed_region
- * have to be passed.
+ * Pass the same paddr and size used for apple_sart_add_allowed_region().
+ * On any failure the caller must retain the backing buffer and retry
+ * removal before freeing it.
  *
  * @sart: SART reference
  * @paddr: Start address of the region no longer used for DMA

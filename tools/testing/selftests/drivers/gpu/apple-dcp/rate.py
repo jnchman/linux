@@ -1751,3 +1751,74 @@ int main(void)
 }
 """
     return prefix + production + controls
+
+
+def panel_range_publication(root):
+    """Feed TimingElements through catalog admission, lookup and DRM publication."""
+    f = parser_fixture(root)
+    unit = ('#define iomfb_is_m4(...) false\n#define iomfb_m4_get_mode(...) (-95)\n'
+            '#define DCP_FIRMWARE_V_27_0 0x2700\n' + panel_dimensions(root))
+    unit = unit.replace('probing->hpd_mutex && probing->dcpavserv.lock',
+                        '(probing->hpd_mutex || probing->fw_compat == DCP_FIRMWARE_V_27_0) && probing->dcpavserv.lock')
+    unit = unit.replace(block(unit, 'static void drm_connector_set_vrr_capable_property('), r'''
+static bool advertised;
+static void drm_connector_set_vrr_capable_property(struct drm_connector *c, bool capable)
+{
+    advertised = capable;
+}
+''')
+    cases = []
+    floor, top = 24 << 16, 120 << 16
+    delta = top // 500
+
+    def case(rate, pair, lo=0, hi=0, usb=False, duplicate=False):
+        entry = copy.deepcopy(f['timing_fixture'][0])
+        entry['VerticalAttributes']['PreciseSyncRate'] = rate
+        for key, value in zip(('MinimumVariableRefreshRate', 'MaximumVariableRefreshRate'), pair):
+            if value is not None:
+                entry[key] = value
+        if duplicate:
+            entry = f['ObjectPairs'](list(entry.items()) + [('MinimumVariableRefreshRate', floor)])
+        data = bytearray(struct.pack('<I', 0xd3))
+        f['wire']([entry], data)
+        cases.append('''{
+            static const u8 blob[] = { %s };
+            struct dcp_parse_ctx ctx;
+            struct dcp_display_mode selected;
+            reset();
+            d.hw.iomfb_method_profile = 0;
+            d.fw_compat = DCP_FIRMWARE_V_27_0;
+            d.panel.width_mm = 345;
+            d.panel.height_mm = 223;
+            d.fixed_connector_type = DRM_MODE_CONNECTOR_eDP;
+            d.clamshell = %d;
+            d.connector_type = d.clamshell ? DRM_MODE_CONNECTOR_USB : DRM_MODE_CONNECTOR_eDP;
+            assert(!parse(blob, sizeof(blob), &ctx));
+            ctx.dcp = &d;
+            assert(!dcp_modes_replace(&d, &ctx, dcp_modes_transfer_begin(&d)));
+            assert(d.nr_modes == 1 && lookup_mode(&d, &d.modes[0].mode, &selected));
+            assert(selected.vrr == %d);
+            assert(selected.needs_timestamps == %d);
+            advertised = %d;
+            probe(true);
+            assert(advertised == %d);
+            assert(con.base.display_info.monitor_range.min_vfreq == %d);
+            assert(con.base.display_info.monitor_range.max_vfreq == %d);
+            cleanup();
+        }''' % (','.join(map(str, data)), usb, usb and bool(lo),
+                (not usb and abs(rate - top) <= delta) or bool(lo),
+                not lo, bool(lo), (lo + 65535) >> 16, hi >> 16))
+
+    for rate in (top, top - delta, top + delta, round(119.88 * 65536)):
+        case(rate, (), floor, rate)
+        case(rate, (0, 0), floor, rate)
+    for rate in (60 << 16, top - delta - 1, top + delta + 1, round(119.60 * 65536)):
+        case(rate, ())
+    for pair in ((0,), (None, top), (floor,), (0, top), (top, floor), (floor, top + 1)):
+        case(top, pair)
+    case(top, (floor, top), duplicate=True)
+    low, high = floor + 16384, round(119.88 * 65536)
+    case(top, (low, high), low, high)
+    case(top, (), usb=True)
+    case(top, (low, high), low, high, usb=True)
+    return unit.replace('    transport_edid=raw;', '    transport_edid=raw;\n' + '\n'.join(cases), 1)

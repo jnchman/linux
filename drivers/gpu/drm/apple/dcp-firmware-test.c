@@ -113,6 +113,8 @@ static void dcp_firmware_27_pin_precedence(struct kunit *test)
 	static const char t6030[] = "apple,t6030-dcp";
 	static const char t6041[] = "apple,t6041-dcp\0apple,dcp";
 	static const char t6041_ext[] = "apple,t6041-dcpext\0apple,dcpext";
+	static const char t6031[] = "apple,t6031-dcp";
+	static const char t6031_ext[] = "apple,t6031-dcpext";
 	static const char t8122[] = "apple,t8122-dcp\0apple,dcp";
 	static const char t8122_ext[] = "apple,t8122-dcpext\0apple,dcpext";
 	static const char t8142[] = "apple,t8142-dcp";
@@ -265,6 +267,24 @@ static void dcp_firmware_27_pin_precedence(struct kunit *test)
 			apple_t8122_dcpext_v27_2(&fx->ext_node) ?
 			DCP_FIRMWARE_V_27_0 : DCP_FIRMWARE_UNKNOWN);
 	fx->dev.of_node = &fx->node;
+
+	/* T6031 shares its internal image. The external tuples must be exact. */
+	fx->props[3].length = sizeof(t6031);
+	fx->props[3].value = (void *)t6031;
+	fx->ext_props[2].length = sizeof(t6031_ext);
+	fx->ext_props[2].value = (void *)t6031_ext;
+	KUNIT_EXPECT_FALSE(test,
+			   apple_t6031_dcpext_v27_2_for_internal(&fx->ext_node, &fx->node));
+	fx->props[2].value = (void *)APPLE_T6031_DCP_26B123_UUID;
+	KUNIT_EXPECT_TRUE(test,
+			  apple_t6031_dcpext_v27_2_for_internal(&fx->ext_node, &fx->node));
+	fx->props[2].value = (void *)APPLE_T6031_DCP_26B131_UUID;
+	KUNIT_EXPECT_TRUE(test,
+			  apple_t6031_dcpext_v27_2_for_internal(&fx->ext_node, &fx->node));
+	fx->ext_props[0].length = 2 * sizeof(__be32);
+	KUNIT_EXPECT_FALSE(test,
+			   apple_t6031_dcpext_v27_2_for_internal(&fx->ext_node, &fx->node));
+	fx->ext_props[0].length = sizeof(compat_27_2);
 
 	/* T6030 external on 27.2: requires pinned UUID, memory-ready=1, disp-0, and !idle. */
 	{
@@ -600,6 +620,12 @@ static void dcp_firmware_27_t6030_boot_rate(struct kunit *test)
 		hw = of_device_get_match_data(&dev);
 		KUNIT_ASSERT_NOT_NULL(test, hw);
 		KUNIT_EXPECT_FALSE(test, hw->only_120hz_modes);
+		dcp->hw = *hw;
+		dcp->panel.width_mm = 345;
+		KUNIT_EXPECT_FALSE(test, dcp_paced_rates(dcp));
+		for (i = 0; i < ARRAY_SIZE(timings); i++)
+			KUNIT_EXPECT_EQ(test, dcp_mode_valid(&connector->base, &catalog[i].mode),
+					MODE_OK);
 	}
 
 	/* The catalogue is the test's. */

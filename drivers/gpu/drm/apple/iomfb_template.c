@@ -399,12 +399,11 @@ static void dcp_edr_prepare_v27(struct apple_dcp *dcp, struct dcp_swap_v27 *swap
 {
 	u32 cur = dcp->edr_hm ?: DCP_EDR_UNITY, target = DCP_EDR_UNITY, cap, next;
 	u32 prev_sdr = dcp->edr_sdr;
-	bool restart = dcp->edr_restart;
+	bool restart = READ_ONCE(dcp->edr_restart);
 	ktime_t now = ktime_get();
 	s64 us;
 	u64 bri;
 
-	dcp->edr_restart = false;
 	WRITE_ONCE(dcp->edr_ramping, false);
 	if ((!dcp->output_edr && !dcp->edr_hm) || !sdr)
 		return;
@@ -423,11 +422,12 @@ static void dcp_edr_prepare_v27(struct apple_dcp *dcp, struct dcp_swap_v27 *swap
 	us = clamp_t(s64, ktime_us_delta(now, dcp->edr_step), 0, DCP_EDR_HOLDOFF_US);
 	next = dcp_edr_next_timed(cur, target, cap, prev_sdr, sdr, us);
 	dcp->edr_step = now;
-	bri = (u64)sdr * next / DCP_EDR_UNITY;
+	/* Keep brightness in millinits to match the reciprocal scale. */
+	bri = (u64)sdr * next;
 	/* No BLM settle for the frame this swap shows (iomfb_v27_blm_on_displayed()). */
 	WRITE_ONCE(dcp->v27_blm_edr, true);
 	swap->brightness_update = 1;
-	swap->brightness_nits = dcp_binary64_ratio(bri, 1);
+	swap->brightness_nits = dcp_binary64_ratio(bri, DCP_EDR_UNITY);
 	swap->bl_flags[2] = 1;
 	swap->edr_scale = dcp_binary64_ratio(DCP_EDR_UNITY, next);
 	/* macOS sends the headroom on the way down too. */
@@ -440,9 +440,9 @@ static void dcp_edr_prepare_v27(struct apple_dcp *dcp, struct dcp_swap_v27 *swap
 		swap->edr_headroom = dcp_binary64_ratio(1, 1);
 		dcp->edr_sent = false;
 	}
-	if (bri * 13 > 4000) {
+	if (bri * 13 > 4000 * DCP_EDR_UNITY) {
 		swap->bl_flags[1] = 1;
-		swap->bl_limit = dcp_binary64_ratio(bri * 13, 10);
+		swap->bl_limit = dcp_binary64_ratio(bri * 13, 10 * DCP_EDR_UNITY);
 	}
 	/* Back at 1.0 without EDR: leave the firmware's values alone again. */
 	dcp->edr_hm = (!dcp->output_edr && next == DCP_EDR_UNITY) ? 0 : next;
@@ -597,8 +597,10 @@ static bool __maybe_unused DCP_FW_NAME(dcp_fw27_keep_panel_mode)(struct apple_dc
 #define DCP_HAS_CLIENT_TEARDOWN	true
 #endif
 
+#if !DCP_FW_H17(DCP_FW_VER) || DCP_FW_VER < DCP_FW_VERSION(27, 0, 0)
 DCP_THUNK_INOUT(dcp_set_digital_out_mode, dcpep_set_digital_out_mode,
 		struct dcp_set_digital_out_mode_req, u32);
+#endif
 
 DCP_THUNK_INOUT(dcp_set_display_device, dcpep_set_display_device, u32, u32);
 
@@ -688,18 +690,6 @@ DCP_THUNK_INOUT(dcp_enable_disable_video_power_savings,
 		dcpep_enable_disable_video_power_savings, u32, int);
 
 #if !DCP_FW_DESKTOP_26(DCP_FW_VER)
-static void dcp_external_hint_done(struct apple_dcp *dcp, void *out, void *cookie)
-{
-	struct dcp_wait_cookie *wait = cookie;
-
-	if (out) {
-		WRITE_ONCE(wait->status, *(u32 *)out);
-		WRITE_ONCE(wait->replied, true);
-	}
-	complete(&wait->done);
-	kref_put(&wait->refcount, release_wait_cookie);
-}
-
 /*
  * After every mode set on an external display macOS sends IOMFB
  * parameters 3 and 6 (16.16): 3 at 1.0, and 6 at 1.0 for an SDR colour
@@ -713,129 +703,33 @@ static void dcp_external_hint_done(struct apple_dcp *dcp, void *out, void *cooki
  * them, and older firmware is not sent them: no macOS trace shows what
  * those builds take under these numbers.
  */
-static void dcp_external_hdr_hints(struct apple_dcp *dcp, bool pq)
+static int dcp_external_hdr_hints(struct apple_dcp *dcp, u64 generation, bool pq)
 {
 	struct iomfb_property hints[2];
 	unsigned int i;
+	int ret;
 
 	iomfb_external_hdr_hint_values(pq, hints);
-
 	for (i = 0; i < ARRAY_SIZE(hints); i++) {
-		struct dcp_set_parameter_dcp param = {
-			.param = hints[i].id,
-			.value = { hints[i].value },
-			.count = 1,
-		};
-		struct dcp_wait_cookie *cookie;
-		unsigned long left;
-
-		cookie = kzalloc(sizeof(*cookie), GFP_KERNEL);
-		if (!cookie)
-			return;
-		init_completion(&cookie->done);
-		kref_init(&cookie->refcount);
-		kref_get(&cookie->refcount);
-		dcp_set_parameter_dcp(dcp, false, &param, dcp_external_hint_done,
-				      cookie);
-		left = wait_for_completion_timeout(&cookie->done,
-						   msecs_to_jiffies(500));
-		if (!left || !READ_ONCE(cookie->replied) ||
-		    READ_ONCE(cookie->status))
-			dev_warn(dcp->dev,
-				 "IOMFB parameter %u = %#x not taken (%s %u)\n",
-				 param.param, param.value[0],
-				 left ? "status" : "timeout",
-				 READ_ONCE(cookie->status));
-		else
-			dev_dbg(dcp->dev, "IOMFB parameter %u = %#x\n",
-				param.param, param.value[0]);
-		kref_put(&cookie->refcount, release_wait_cookie);
+		ret = iomfb_post_mode(dcp, generation, &dcp_methods[dcpep_set_parameter_dcp],
+				      &hints[i]);
+		if (ret == -ESTALE)
+			return ret;
+		if (ret)
+			dev_warn(dcp->dev, "IOMFB parameter %u = %#x not taken: %d\n",
+				 hints[i].id, hints[i].value, ret);
 	}
+	return 0;
 }
 #endif
 
 #if (DCP_FW_H17(DCP_FW_VER) && DCP_FW_VER >= DCP_FW_VERSION(27, 0, 0))
-DCP_THUNK_IN(dcp_cm_mode_a007, dcpep_v27_cm_mode_a007, u32);
-
-/*
- * A007 on its own IOMFB transaction. The transaction's release owns one
- * reference and the caller the other: a reply that comes after the wait
- * gave up never touches freed memory, and whichever path drops the
- * transaction (the queue after the reply, a refused admission, a discard
- * or a transport reset) frees it once the caller is gone.
- */
-struct dcp_v27_cm_mode_rpc {
-	struct iomfb_transaction transaction;
-	struct kref ref;
-	struct completion done;
-	u32 mode;
-	bool acked;
-};
-
-static void dcp_v27_cm_mode_free(struct kref *ref)
+static int dcp_v27_set_cm_mode(struct apple_dcp *dcp, u64 generation)
 {
-	kfree(container_of(ref, struct dcp_v27_cm_mode_rpc, ref));
-}
-
-static void dcp_v27_cm_mode_release(struct iomfb_transaction *transaction)
-{
-	struct dcp_v27_cm_mode_rpc *rpc =
-		container_of(transaction, struct dcp_v27_cm_mode_rpc, transaction);
-
-	kref_put(&rpc->ref, dcp_v27_cm_mode_free);
-}
-
-static void dcp_v27_cm_mode_done(struct apple_dcp *dcp, void *out, void *cookie)
-{
-	struct dcp_v27_cm_mode_rpc *rpc = cookie;
-
-	/* A007 writes no reply: a non-NULL @out is the firmware's ack. */
-	if (out)
-		WRITE_ONCE(rpc->acked, true);
-	complete(&rpc->done);
-}
-
-static void dcp_v27_cm_mode_start(struct apple_dcp *dcp,
-				  struct iomfb_transaction *transaction)
-{
-	struct dcp_v27_cm_mode_rpc *rpc =
-		container_of(transaction, struct dcp_v27_cm_mode_rpc, transaction);
-
-	dcp_cm_mode_a007(dcp, false, &rpc->mode, dcp_v27_cm_mode_done, rpc);
-}
-
-/*
- * Set the UPPipe colour manager mode (A007, firmware 27.2 only). A mode
- * set with a PQ EOTF leaves mode 1. Waits up to 500 ms for the ack, as
- * the mode set's IOMFB parameters do.
- */
-static int dcp_v27_set_cm_mode(struct apple_dcp *dcp, u32 mode)
-{
-	struct dcp_v27_cm_mode_rpc *rpc;
-	int ret;
-
-	/* Only queue pipes serialise a transaction against every other call. */
 	if (!dcp_methods[dcpep_v27_cm_mode_a007].tag[0] ||
 	    dcp->hw.iomfb_method_profile == DCP_IOMFB_METHODS_H17G)
 		return -EOPNOTSUPP;
-	rpc = kzalloc_obj(*rpc);
-	if (!rpc)
-		return -ENOMEM;
-	kref_init(&rpc->ref);
-	init_completion(&rpc->done);
-	rpc->transaction.start = dcp_v27_cm_mode_start;
-	rpc->transaction.release = dcp_v27_cm_mode_release;
-	rpc->mode = mode;
-	kref_get(&rpc->ref);
-	ret = iomfb_queue(dcp, &rpc->transaction);
-	if (ret)
-		dcp_v27_cm_mode_release(&rpc->transaction);
-	else if (!wait_for_completion_timeout(&rpc->done, msecs_to_jiffies(500)))
-		ret = -ETIMEDOUT;
-	else if (!READ_ONCE(rpc->acked))
-		ret = -EIO;
-	kref_put(&rpc->ref, dcp_v27_cm_mode_free);
-	return ret;
+	return iomfb_post_mode(dcp, generation, &dcp_methods[dcpep_v27_cm_mode_a007], NULL);
 }
 #endif
 
@@ -3947,6 +3841,17 @@ static void dcp_swapped(struct apple_dcp *dcp, void *data, void *cookie)
 		}
 		return;
 	}
+#if DCP_FW_H17(DCP_FW_VER) && DCP_FW_VER >= DCP_FW_VERSION(27, 0, 0)
+	/* Only a lit swap accepted with an EDR scale has restarted the ramp. */
+	if (READ_ONCE(dcp->edr_restart) &&
+	    dcp->hw.iomfb_method_profile != DCP_IOMFB_METHODS_H17G) {
+		const struct dcp_swap_v27 *swap = dcp->v27_a407 ?
+			&dcp->present_v27_a407.swap : &dcp->present_v27.swap;
+
+		if (swap->bl_flags[2])
+			WRITE_ONCE(dcp->edr_restart, false);
+	}
+#endif
 	/* A rejected swap above keeps the previous frame's notch geometry. */
 	dcp_notch_scanned_out(dcp, READ_ONCE(dcp->notch_swap_y));
 	if (dcp_is_ext26(dcp) && dcp->ext26_early_complete && dcp->ext26_early_id == swap_id) {
@@ -4290,6 +4195,7 @@ static void dcp_set_matrix_done(struct apple_dcp *dcp, void *out, void *cookie)
 	dcp_matrix_next(dcp, NULL, NULL);
 }
 
+#if !DCP_FW_H17(DCP_FW_VER) || DCP_FW_VER < DCP_FW_VERSION(27, 0, 0)
 static void complete_set_digital_out_mode(struct apple_dcp *dcp, void *data,
 					  void *cookie)
 {
@@ -4304,6 +4210,7 @@ static void complete_set_digital_out_mode(struct apple_dcp *dcp, void *data,
 		kref_put(&wait->refcount, release_wait_cookie);
 	}
 }
+#endif
 
 #if DCP_FW_DESKTOP_26(DCP_FW_VER)
 struct dcp_modeset_cookie {
@@ -4675,20 +4582,11 @@ int DCP_FW_NAME(iomfb_modeset)(struct apple_dcp *dcp,
 	return ret;
 }
 #else
+#if !DCP_FW_H17(DCP_FW_VER) || DCP_FW_VER < DCP_FW_VERSION(27, 0, 0)
 /* DCP applies Adaptive Sync changes when the display mode is reselected. */
 static void dcp_on_set_adaptive_sync(struct apple_dcp *dcp, void *out,
 				     void *cookie)
 {
-#if (DCP_FW_H17(DCP_FW_VER) && DCP_FW_VER >= DCP_FW_VERSION(27, 0, 0))
-	if (!out || get_unaligned_le32(out)) {
-		struct dcp_wait_cookie *wait = cookie;
-
-		wait->status = -EOPNOTSUPP;
-		complete(&wait->done);
-		kref_put(&wait->refcount, release_wait_cookie);
-		return;
-	}
-#endif
 	dcp_set_digital_out_mode(dcp, false, &dcp->mode,
 				 complete_set_digital_out_mode, cookie);
 }
@@ -4697,12 +4595,7 @@ static void dcp_set_adaptive_sync(struct apple_dcp *dcp, u32 min_vrr,
 				  void *cookie)
 {
 	struct dcp_set_parameter_dcp param = {
-		.param =
-#if (DCP_FW_H17(DCP_FW_VER) && DCP_FW_VER >= DCP_FW_VERSION(27, 0, 0))
-		15,
-#else
-		IOMFBPARAM_ADAPTIVE_SYNC,
-#endif
+		.param = IOMFBPARAM_ADAPTIVE_SYNC,
 		.value = {
 			min_vrr, /* minRR, 16.16 fixed-point Hz */
 			0,       /* mediaTargetRate */
@@ -4718,9 +4611,13 @@ static void dcp_set_adaptive_sync(struct apple_dcp *dcp, u32 min_vrr,
 	dcp_set_parameter_dcp(dcp, false, &param, dcp_on_set_adaptive_sync,
 			      cookie);
 }
+#endif
 
 int DCP_FW_NAME(iomfb_modeset)(struct apple_dcp *dcp,
 			       struct drm_crtc_state *crtc_state
+#if DCP_FW_H17(DCP_FW_VER)
+			       , u64 generation
+#endif
 #if DCP_FW_H17(DCP_FW_VER) && DCP_FW_VER < DCP_FW_VERSION(27, 0, 0)
 			       , struct drm_plane_state *primary
 #endif
@@ -4728,11 +4625,17 @@ int DCP_FW_NAME(iomfb_modeset)(struct apple_dcp *dcp,
 {
 	struct dcp_display_mode *mode __free(kfree) = kzalloc_obj(*mode);
 	const struct drm_display_mode *phys = dcp_crtc_phys_mode(crtc_state);
-	struct dcp_wait_cookie *cookie;
 	struct dcp_color_mode selected_color = { .score = -1 };
 	const struct dcp_color_mode *cmode;
 	bool paired = false;
-	bool keep_mode = false;
+#if !DCP_FW_H17(DCP_FW_VER)
+	u64 generation = READ_ONCE(dcp->typec_generation);
+#endif
+#if DCP_FW_H17(DCP_FW_VER) && DCP_FW_VER >= DCP_FW_VERSION(27, 0, 0)
+	bool keep_mode = false, cm_mode0 = false, selected = false;
+#else
+	struct dcp_wait_cookie *cookie;
+#endif
 	bool vrr;
 	int ret;
 
@@ -4840,6 +4743,8 @@ int DCP_FW_NAME(iomfb_modeset)(struct apple_dcp *dcp,
 		}
 	}
 #endif
+	if (!iomfb_modeset_current(dcp, generation))
+		return -ESTALE;
 	scoped_guard(spinlock_irqsave, &dcp->hdr.lock) {
 		dcp->mode = (struct dcp_set_digital_out_mode_req){
 			.color_mode_id = mode->color_mode_id,
@@ -4869,6 +4774,33 @@ int DCP_FW_NAME(iomfb_modeset)(struct apple_dcp *dcp,
 	      (dcp_vrr_live(dcp) || crtc_state->vrr_enabled);
 	dcp->vrr_floor.on = 0;
 
+	dcp->swap_submit_timestamp = 0;
+#if DCP_FW_H17(DCP_FW_VER) && DCP_FW_VER >= DCP_FW_VERSION(27, 0, 0)
+	if (keep_mode || DCP_FW_NAME(dcp_fw27_keep_panel_mode)(dcp)) {
+		/* No command was sent. Keep the last confirmed state. */
+		vrr = dcp->vrr_enabled;
+	} else {
+		u32 minimum = vrr ? mode->min_vrr : 0;
+
+		ret = dcp_peer_modeset_v27(dcp, mode->timing_mode_id, mode->color_mode_id,
+					   minimum);
+		if (ret != -EOPNOTSUPP) {
+			if (ret)
+				return ret;
+			paired = true;
+			crtc_state->color_mgmt_changed = true;
+		} else {
+			if (dcp_peer_needs_pair_v27(dcp, mode->mode.clock))
+				return -EINVAL;
+			ret = iomfb_v27_select_mode(dcp, generation, mode->vrr, minimum, &vrr);
+			if (ret)
+				return ret;
+			/* A failure before publication may leave the new floor armed. */
+			selected = true;
+			dcp->vrr_floor.uncertain = vrr;
+		}
+	}
+#else
 	cookie = kzalloc(sizeof(*cookie), GFP_KERNEL);
 	if (!cookie)
 		return -ENOMEM;
@@ -4879,7 +4811,6 @@ int DCP_FW_NAME(iomfb_modeset)(struct apple_dcp *dcp,
 	/* increase refcount to ensure the receiver has a reference */
 	kref_get(&cookie->refcount);
 
-	dcp->swap_submit_timestamp = 0;
 #if DCP_FW_H17(DCP_FW_VER) && DCP_FW_VER < DCP_FW_VERSION(27, 0, 0)
 	if (dcp_is_ext26(dcp)) {
 		ret = ext26_open_client(dcp);
@@ -4891,36 +4822,11 @@ int DCP_FW_NAME(iomfb_modeset)(struct apple_dcp *dcp,
 	}
 #endif
 
-	if (keep_mode) {
-		dev_info(dcp->dev, "keeping the panel's mode after the sleep\n");
+	if (DCP_INHERIT_BOOT_MODE && !dcp_is_ext26(dcp) &&
+	    dcp->hw.iomfb_method_profile != DCP_IOMFB_METHODS_H17P_EXTERNAL)
 		complete_set_digital_out_mode(dcp, NULL, cookie);
-	} else if ((DCP_INHERIT_BOOT_MODE || DCP_FW_NAME(dcp_fw27_keep_panel_mode)(dcp)) &&
-	    !dcp_is_ext26(dcp) &&
-	    dcp->hw.iomfb_method_profile !=
-	    DCP_IOMFB_METHODS_H17P_EXTERNAL) {
-		dev_info(dcp->dev, "inheriting the bootloader's display mode (%u fixed timing(s))\n",
-			 dcp_nr_timings(dcp));
-		complete_set_digital_out_mode(dcp, NULL, cookie);
-	} else
-#if (DCP_FW_H17(DCP_FW_VER) && DCP_FW_VER >= DCP_FW_VERSION(27, 0, 0))
-	if ((ret = dcp_peer_modeset_v27(dcp, mode->timing_mode_id,
-				      mode->color_mode_id,
-				      crtc_state->vrr_enabled && mode->vrr ? mode->min_vrr : 0)) != -EOPNOTSUPP) {
-		cookie->status = ret;
-		paired = true;
-		if (!ret)
-			crtc_state->color_mgmt_changed = true;
-		complete_set_digital_out_mode(dcp, NULL, cookie);
-	} else if (dcp_peer_needs_pair_v27(dcp, mode->mode.clock)) {
-		/* No pair for a timing one engine cannot drive: never single-pipe it. */
-		cookie->status = -EINVAL;
-		paired = true;
-		complete_set_digital_out_mode(dcp, NULL, cookie);
-	} else
-#endif
-	if ((mode->vrr || dcp->vrr_enabled) &&
-	    dcp->hw.iomfb_method_profile !=
-	    DCP_IOMFB_METHODS_H17P_EXTERNAL)
+	else if ((mode->vrr || dcp->vrr_enabled) &&
+		 dcp->hw.iomfb_method_profile != DCP_IOMFB_METHODS_H17P_EXTERNAL)
 		dcp_set_adaptive_sync(dcp, vrr ? mode->min_vrr : 0, cookie);
 	else
 		dcp_set_digital_out_mode(dcp, false, &dcp->mode,
@@ -4949,13 +4855,6 @@ int DCP_FW_NAME(iomfb_modeset)(struct apple_dcp *dcp,
 		dev_dbg(dcp->dev,
 			"set_digital_out_mode finished with %d to spare\n",
 			jiffies_to_msecs(ret));
-	}
-	/* A paired mode set that failed left the CRTC with no timing. */
-	if (paired && READ_ONCE(cookie->status)) {
-		ret = (int)READ_ONCE(cookie->status);
-		dev_err_ratelimited(dcp->dev, "paired mode set failed: %d\n", ret);
-		kref_put(&cookie->refcount, release_wait_cookie);
-		return ret;
 	}
 	/*
 	 * The external H17P display reports a link that does not come up
@@ -4986,14 +4885,14 @@ int DCP_FW_NAME(iomfb_modeset)(struct apple_dcp *dcp,
 	}
 #endif
 	kref_put(&cookie->refcount, release_wait_cookie);
-	dcp->vrr_enabled = vrr;
-	if (vrr && dcp_vrr_live(dcp))
-		dcp_vrr_floor_arm(&dcp->vrr_floor, mode->min_vrr, mode->max_vrr,
-				  drm_mode_vrefresh(&crtc_state->mode) << 16);
+#endif
 	/* A firmware 27 pair took them on both engines (dcp_peer_finish_v27()). */
 	if (dcp->hw.iomfb_method_profile == DCP_IOMFB_METHODS_H17P_EXTERNAL ||
-	    (dcp->fw_compat == DCP_FIRMWARE_V_27_0 && !dcp_has_panel(dcp) && !paired))
-		dcp_external_hdr_hints(dcp, dcp->output_hdr);
+	    (dcp->fw_compat == DCP_FIRMWARE_V_27_0 && !dcp_has_panel(dcp) && !paired)) {
+		ret = dcp_external_hdr_hints(dcp, generation, dcp->output_hdr);
+		if (ret)
+			return ret;
+	}
 #if (DCP_FW_H17(DCP_FW_VER) && DCP_FW_VER >= DCP_FW_VERSION(27, 0, 0))
 	/*
 	 * On firmware 27.2, every mode set with a PQ EOTF on an unpaired
@@ -5015,15 +4914,27 @@ int DCP_FW_NAME(iomfb_modeset)(struct apple_dcp *dcp,
 	if (dcp->fw_compat == DCP_FIRMWARE_V_27_0 && !dcp_has_panel(dcp) && !paired &&
 	    !dcp_is_typec_output(dcp) &&
 	    dcp->output_pq && dcp_methods[dcpep_v27_cm_mode_a007].tag[0]) {
-		ret = dcp_v27_set_cm_mode(dcp, 0);
+		ret = dcp_v27_set_cm_mode(dcp, generation);
 		if (ret && ret != -EOPNOTSUPP) {
 			dev_warn(dcp->dev, "PQ colour manager mode 0 not set: %d\n", ret);
 			return ret;
 		}
-		if (!ret)
-			WRITE_ONCE(dcp->pq_cm_mode0, true);
+		cm_mode0 = !ret;
 	}
 #endif
+	scoped_guard(spinlock_irqsave, &dcp->mode_state.lock) {
+		if (dcp->mode_state.invalidated || generation != READ_ONCE(dcp->typec_generation))
+			return -ESTALE;
+		dcp->vrr_enabled = vrr;
+#if DCP_FW_H17(DCP_FW_VER) && DCP_FW_VER >= DCP_FW_VERSION(27, 0, 0)
+		if (selected)
+			dcp->vrr_floor.uncertain = false;
+		WRITE_ONCE(dcp->pq_cm_mode0, cm_mode0);
+#endif
+	}
+	if (vrr && dcp_vrr_live(dcp))
+		dcp_vrr_floor_arm(&dcp->vrr_floor, mode->min_vrr, mode->max_vrr,
+				  drm_mode_vrefresh(&crtc_state->mode) << 16);
 	dcp_link_report(dcp, phys);
 	if (dcp_has_panel(dcp) && dcp_backlight_pending(dcp))
 		schedule_work(&dcp->bl_update_wq);

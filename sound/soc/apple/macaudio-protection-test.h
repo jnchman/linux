@@ -535,7 +535,8 @@ static int macaudio_test_spin(void *data)
 	for (;;) {
 		now = ktime_get();
 		if (!READ_ONCE(s->ma->spk_granted)) {
-			s->closed = now;
+			/* The lease may expire between the clock read and the gate read. */
+			s->closed = ktime_get();
 			break;
 		}
 		if (!ktime_before(now, s->deadline))
@@ -817,15 +818,20 @@ static void macaudio_spk_sleep_closes_the_gate_first(struct kunit *test)
 
 	macaudio_test_spk_card(test, &t, &macaudio_j316_cfg, SN012776_0DB);
 	macaudio_test_take(test, &t);
-	KUNIT_EXPECT_EQ(test, macaudio_test_write(test, &t, SPEAKER_LEASE_MAX_MS), 0);
 
+	/* Thread creation must not eat into the lease under test. */
 	z.ma = t.ma;
 	init_completion(&z.done);
-	mutex_lock(&t.ma->spk_mutex);
-	task = kthread_run(macaudio_test_sleep_prepare, &z, "spk-sleep");
+	task = kthread_create(macaudio_test_sleep_prepare, &z, "spk-sleep");
 	KUNIT_ASSERT_FALSE(test, IS_ERR(task));
-	for (i = 0; i < 100 && !READ_ONCE(t.ma->pm_quiesced); i++)
+	KUNIT_EXPECT_EQ(test, macaudio_test_write(test, &t, SPEAKER_LEASE_MAX_MS), 0);
+	mutex_lock(&t.ma->spk_mutex);
+	wake_up_process(task);
+	for (i = 0; i < 100; i++) {
+		if (READ_ONCE(t.ma->pm_quiesced) && !READ_ONCE(t.ma->spk_granted))
+			break;
 		usleep_range(500, 1000);
+	}
 
 	/* Closed at once, with the floor still waiting for the lock */
 	KUNIT_EXPECT_TRUE(test, READ_ONCE(t.ma->pm_quiesced));
@@ -918,6 +924,39 @@ static void macaudio_test_record(struct macaudio_test_spk *t)
 		macaudio_test_vol(t->vols[i])->record = true;
 		macaudio_test_vol(t->vols[i])->nhist = 0;
 	}
+}
+
+/* The notifier chain unwinds without any device suspend or resume. */
+static void macaudio_spk_expired_lease_refusal(struct kunit *test)
+{
+	struct macaudio_test_spk t;
+
+	macaudio_test_spk_card(test, &t, &macaudio_j316_cfg, SN012776_0DB);
+	macaudio_test_take(test, &t);
+	KUNIT_ASSERT_EQ(test, macaudio_test_write(test, &t, SPEAKER_LEASE_MIN_MS), 0);
+	msleep(3 * SPEAKER_LEASE_MIN_MS);
+	macaudio_test_settle(t.ma);
+	KUNIT_ASSERT_FALSE(test, macaudio_spk_admitted(t.ma));
+	macaudio_test_expect_vols(test, &t, 0);
+	macaudio_test_record(&t);
+
+	for (unsigned int i = 0; i < 2; i++) {
+		macaudio_pm_notify(&t.ma->pm_nb, PM_SUSPEND_PREPARE, NULL);
+		KUNIT_EXPECT_EQ(test, macaudio_test_write(test, &t, 30), -EBUSY);
+		macaudio_pm_notify(&t.ma->pm_nb, PM_POST_SUSPEND, NULL);
+		KUNIT_EXPECT_EQ(test, t.ma->pm_sleeps, i + 1);
+		KUNIT_EXPECT_EQ(test, macaudio_test_write(test, &t, 30), -ETIMEDOUT);
+		KUNIT_EXPECT_FALSE(test, macaudio_spk_admitted(t.ma));
+		macaudio_test_expect_vols(test, &t, 0);
+	}
+	for (unsigned int i = 0; i < MACAUDIO_TEST_NR_SPK; i++) {
+		struct macaudio_test_vol *vol = macaudio_test_vol(t.vols[i]);
+
+		for (unsigned int j = 0; j < vol->nhist; j++)
+			KUNIT_EXPECT_EQ(test, vol->hist[j], 0L);
+	}
+	KUNIT_EXPECT_EQ(test, macaudio_test_write(test, &t, SPEAKER_LEASE_MAX_MS), 0);
+	KUNIT_EXPECT_TRUE(test, macaudio_spk_admitted(t.ma));
 }
 
 /* The steps a withdrawal wrote to one amp: falling, ending at the floor */
@@ -1454,6 +1493,7 @@ static struct kunit_case macaudio_protection_cases[] = {
 	KUNIT_CASE(macaudio_spk_lease_expires),
 	KUNIT_CASE(macaudio_spk_renewal_extends_lease),
 	KUNIT_CASE(macaudio_spk_system_sleep),
+	KUNIT_CASE(macaudio_spk_expired_lease_refusal),
 	KUNIT_CASE(macaudio_spk_failed_floor_is_permanent),
 	KUNIT_CASE(macaudio_spk_failed_grant_floors),
 	KUNIT_CASE(macaudio_spk_j700_levels),

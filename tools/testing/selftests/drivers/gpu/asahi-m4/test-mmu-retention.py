@@ -40,7 +40,7 @@ handoff='\n'.join(body(mm,m) for m in ['fn lock(&self) {\n        self.lock_ap',
 mid=r'''
 }
 struct Quirks{handoff_lock:bool,clean_tables:bool}
-struct SlotTTBS{ttb0:AtomicU64,ttb1:AtomicU64}struct UatShared{handoff:Handoff,ttbs:[SlotTTBS;64],map_kernel_to_user:bool,kernel_ttb1:u64,binding_generations:[u64;64],binding_published:[bool;64],owned_user_roots:[u64;64],clean_poc:bool,quirks:Quirks}
+struct SlotTTBS{ttb0:AtomicU64,ttb1:AtomicU64}struct UatShared{user_upper:Option<UatPageTable>,handoff:Handoff,ttbs:[SlotTTBS;64],map_kernel_to_user:bool,kernel_ttb1:u64,binding_generations:[u64;64],binding_published:[bool;64],owned_user_roots:[u64;64],clean_poc:bool,quirks:Quirks}
 impl UatShared{fn handoff(&self)->&Handoff{&self.handoff}fn ttbs(&self)->&[SlotTTBS;64]{&self.ttbs}}
 struct UatInner{firmware:UatFirmware,m4_adopted:bool,clean_poc:bool,failed:AtomicBool,shared:Mutex<UatShared>}
 '''
@@ -52,7 +52,7 @@ raii='#[path="'+str(ROOT/'drivers/gpu/drm/asahi/mmu/ppl.rs')+'"]mod ppl;\n'+'\n'
 inner='impl UatInner{\n'+'\n'.join(body(mm,m) for m in ['fn lock(&self) -> Guard', 'fn check_m4(', 'fn lock_handoff(', 'fn lock_m4_upper('])+'\n}\n'
 models=r'''
 fn uat(m4:bool,firmware:UatFirmware)->Rc<UatInner>{uat_with(m4,firmware,false,false)}
-fn uat_with(m4:bool,firmware:UatFirmware,clean_poc:bool,clean_tables:bool)->Rc<UatInner>{Rc::new(UatInner{firmware,m4_adopted:m4,clean_poc,failed:AtomicBool::new(false),shared:Mutex::new(UatShared{handoff:Handoff::new(),ttbs:std::array::from_fn(|_|SlotTTBS{ttb0:AtomicU64::new(0),ttb1:AtomicU64::new(0)}),map_kernel_to_user:!m4,kernel_ttb1:0x800000000,binding_generations:[0;64],binding_published:[false;64],owned_user_roots:[0;64],clean_poc,quirks:Quirks{handoff_lock:true,clean_tables}})})}
+fn uat_with(m4:bool,firmware:UatFirmware,clean_poc:bool,clean_tables:bool)->Rc<UatInner>{Rc::new(UatInner{firmware,m4_adopted:m4,clean_poc,failed:AtomicBool::new(false),shared:Mutex::new(UatShared{user_upper:None,handoff:Handoff::new(),ttbs:std::array::from_fn(|_|SlotTTBS{ttb0:AtomicU64::new(0),ttb1:AtomicU64::new(0)}),map_kernel_to_user:!m4,kernel_ttb1:0x800000000,binding_generations:[0;64],binding_published:[false;64],owned_user_roots:[0;64],clean_poc,quirks:Quirks{handoff_lock:true,clean_tables}})})}
 #[derive(Clone,Copy)]struct Prot{cached:bool}impl Prot{fn is_cached_noncoherent(&self)->bool{self.cached}}
 struct Mutation;impl Drop for Mutation{fn drop(&mut self){MUTATIONS.fetch_sub(1,Ordering::Relaxed);}}
 struct MapTable{fail:bool}impl MapTable{fn unmap_pages(&mut self,_r:Range<u64>)->Result{LEAF_CLEARS.fetch_add(1,Ordering::Relaxed);if self.fail{Err(EIO)}else{Ok(())}}
@@ -106,7 +106,7 @@ fn fail_stop_race_tests(){
 }
 fn page_tests(){for retain in [false,true]{reset();let mut p=UatPageTable::new();if retain{p.retain();}drop(p);assert_eq!(TREE_FREES.load(Ordering::Relaxed),usize::from(!retain));assert_eq!(ROOT_FREES.load(Ordering::Relaxed),usize::from(!retain));}}
 fn new_binding()->Rc<Mutex<VmBinding>>{Rc::new(Mutex::new(VmBinding{active_users:0,bind_token:None,binding:None,generation:0,ttb:0x804000000}))}
-fn bind_tests(){for m4 in [false,true]{for blocked in [false,true]{if blocked&&!m4{continue;}reset();let u=uat(m4,UatFirmware::Handoff);{let shared=u.shared.lock();shared.handoff.lock_fw.store(u8::from(blocked),Ordering::Relaxed);}let backend=Uat{inner:u.clone(),slots:Allocator};let vm=Vm{id:9,binding:new_binding()};let result=backend.bind(&vm);let s=u.shared.lock();if blocked{assert!(result.is_err());assert_eq!(s.ttbs[4].ttb0.load(Ordering::Relaxed),0);assert_eq!(s.binding_generations[4],0);assert_eq!(s.owned_user_roots[4],0);assert_eq!(vm.binding.lock().generation,0);assert!(u.failed.load(Ordering::Acquire));}else{let bound=result.unwrap();assert_eq!(bound.1,4);assert_eq!(s.ttbs[4].ttb0.load(Ordering::Relaxed),0x804000001|(4<<48));assert_eq!(s.ttbs[4].ttb1.load(Ordering::Relaxed),if m4{0}else{0x800000001|(4<<48)});assert_eq!(vm.binding.lock().generation,1);}assert_eq!(s.handoff.lock_ap.load(Ordering::Relaxed),0);}}
+fn bind_tests(){for m4 in [false,true]{for blocked in [false,true]{if blocked&&!m4{continue;}reset();let u=uat(m4,UatFirmware::Handoff);if m4{u.shared.lock().user_upper=allocate(false,false).unwrap();}{let shared=u.shared.lock();shared.handoff.lock_fw.store(u8::from(blocked),Ordering::Relaxed);}let backend=Uat{inner:u.clone(),slots:Allocator};let vm=Vm{id:9,binding:new_binding()};let result=backend.bind(&vm);let s=u.shared.lock();if blocked{assert!(result.is_err());assert_eq!(s.ttbs[4].ttb0.load(Ordering::Relaxed),0);assert_eq!(s.binding_generations[4],0);assert_eq!(s.owned_user_roots[4],0);assert_eq!(vm.binding.lock().generation,0);assert!(u.failed.load(Ordering::Acquire));}else{let bound=result.unwrap();assert_eq!(bound.1,4);assert_eq!(s.ttbs[4].ttb0.load(Ordering::Relaxed),0x804000001|(4<<48));assert_eq!(s.ttbs[4].ttb1.load(Ordering::Relaxed),if m4{0x808000001|(4<<48)}else{0x800000001|(4<<48)});assert_eq!(vm.binding.lock().generation,1);}assert_eq!(s.handoff.lock_ap.load(Ordering::Relaxed),0);}}
  // A previously faulted M4 is refused before any new lock or TTBAT generation mutation.
  let u=uat(true,UatFirmware::Handoff);u.failed.store(true,Ordering::Release);let backend=Uat{inner:u.clone(),slots:Allocator};assert!(backend.bind(&Vm{id:9,binding:new_binding()}).is_err());assert_eq!(u.shared.lock().binding_generations[4],0);
 }
@@ -148,11 +148,93 @@ fn generation_churn_test(){
  let next=backend.bind(&Vm{id:999,binding:new_binding()}).unwrap();assert_eq!(next.0.binding.lock().generation,3);
 }
 fn vm_drop_tests(){for (m4,blocked,pre_failed) in [(false,false,false),(true,false,false),(true,true,false),(true,false,true)]{reset();let u=uat(m4,UatFirmware::Handoff);let binding=new_binding();binding.lock().bind_token=Some(Token(3));let low=0x804000001|(4<<48);{let mut s=u.shared.lock();s.ttbs[4].ttb0.store(low,Ordering::Release);s.owned_user_roots[4]=low;s.handoff.lock_fw.store(u8::from(blocked),Ordering::Release);}u.failed.store(pre_failed,Ordering::Release);drop(VmInner{id:9,binding,uat_inner:u.clone(),page_table:UatPageTable::new()});let uncertain=blocked||pre_failed;assert_eq!(ROOT_FREES.load(Ordering::Relaxed),usize::from(!uncertain));assert_eq!(TREE_FREES.load(Ordering::Relaxed),usize::from(!uncertain));let s=u.shared.lock();assert_eq!(s.ttbs[4].ttb0.load(Ordering::Relaxed),if uncertain{low}else{0});assert_eq!(s.owned_user_roots[4],if uncertain{low}else{0});assert_eq!(s.handoff.lock_ap.load(Ordering::Relaxed),0);assert_eq!(u.failed.load(Ordering::Acquire),uncertain);}}
-fn main(){ttbat_clean_tests();generation_churn_test();mapping_tests();page_tests();bind_tests();vm_drop_tests();fail_stop_race_tests();println!("Shared Rust fault injection passed: G15/Neo normal and cached frees exactly once; M4 cached/timeout/partial-unmap retains node+backing+VA; guards released before free; M4 bind timeout changes no TTBAT/generation; VM-drop timeout retains physical tables/root; faulted M4 admission rejects before and after lock acquisition; a non-snooping adopted UAT writes back the TTBAT slot once on bind and once on VM teardown (mock hardware)");}
+fn main(){upper_tests();ttbat_clean_tests();generation_churn_test();mapping_tests();page_tests();bind_tests();vm_drop_tests();fail_stop_race_tests();println!("Shared Rust fault injection passed: G15/Neo normal and cached frees exactly once; M4 cached/timeout/partial-unmap retains node+backing+VA; guards released before free; M4 bind timeout changes no TTBAT/generation; VM-drop timeout retains physical tables/root; faulted M4 admission rejects before and after lock acquisition; a non-snooping adopted UAT writes back the TTBAT slot once on bind and once on VM teardown (mock hardware)");}
 '''
-source=pre+handoff+mid+raii+inner+models+map_drop+pages+bindings+helpers+bind+vm+main
+# Drive the constructor's allocation branch with failures at allocation and clean.
+constructor = body(mm, 'fn new_adopted_inner(')
+allocation = constructor[constructor.index('let user_upper ='):constructor.index('let inner = Arc::')]
+reader = body(mm, 'pub(crate) fn check_adopted_bindings(')
+upper = r'''
+const EINVAL:i32=22;
+static FAIL: AtomicUsize = AtomicUsize::new(0);
+struct Geometry { ias:u32, oas:u32 }
+impl UatPageTable {
+    fn ttb(&self) -> u64 { self.ttb }
+    fn try_alloc(ias:u32, oas:u32) -> Result<Self> {
+        assert_eq!((ias, oas), (42, 42));
+        if FAIL.load(Ordering::Relaxed) == 1 { return Err(12); }
+        let mut page=Self::new(); page.ttb=0x808000000; Ok(page)
+    }
+    fn enable_clean_poc(&mut self) -> Result {
+        if FAIL.load(Ordering::Relaxed) == 2 { return Err(EIO); }
+        pgtable::clean_poc(self.ttb as *const u8, UAT_PGSZ);
+        pgtable::poc_barrier();
+        Ok(())
+    }
+}
+fn allocate(map_kernel_to_user: bool, reserved_ram: bool) -> Result<Option<UatPageTable>> {
+    let geometry = Geometry { ias:42, oas:42 };
+    __ALLOCATE__
+    Ok(user_upper)
+}
+struct Reader { inner:Rc<UatInner>, kernel_lower_vm:UatPageTable }
+impl Reader { __READER__ }
+fn upper_tests() {
+    reset();
+    for (shared, reserved) in [(true,false),(false,true),(true,true)] {
+        assert!(allocate(shared,reserved).unwrap().is_none());
+    }
+    for failure in [1,2] {
+        FAIL.store(failure,Ordering::Relaxed);
+        assert_eq!(allocate(false,false).err(), Some(if failure==1 {12} else {EIO}));
+        assert_eq!(ROOT_FREES.load(Ordering::Relaxed),failure-1);
+        assert!(CLEANS.lock().unwrap().is_empty());
+    }
+    FAIL.store(0,Ordering::Relaxed);
+    for reserved in [true,false] {
+        reset();
+        let u=uat_with(true,UatFirmware::Handoff,true,false);
+        let backend=Uat{inner:u.clone(),slots:Allocator};
+        let reader=Reader{inner:u.clone(),kernel_lower_vm:UatPageTable::new()};
+        {
+            let mut s=u.lock();
+            s.user_upper=allocate(false,reserved).unwrap();
+            s.ttbs[0].ttb0.store(reader.kernel_lower_vm.ttb()|1,Ordering::Release);
+            s.ttbs[0].ttb1.store(s.kernel_ttb1|1,Ordering::Release);
+        }
+        if !reserved {
+            assert_eq!(*CLEANS.lock().unwrap(),[(0x808000000,UAT_PGSZ)]);
+            assert!(BARRIERS.load(Ordering::Relaxed)>0);
+        }
+        assert_eq!(reader.check_adopted_bindings(),Ok(()));
+        let binding=new_binding();
+        let bound=backend.bind(&Vm{id:42,binding:binding.clone()}).unwrap();
+        let tag=1|(4<<48);
+        let expected=if reserved {0} else {0x808000000|tag};
+        assert_eq!(u.lock().ttbs[4].ttb1.load(Ordering::Acquire),expected);
+        assert_eq!(reader.check_adopted_bindings(),Ok(()));
+        for (slot,wrong) in [(4,0x800000000|tag),(4,expected^1),(63,0x808000001|(63<<48))] {
+            u.lock().ttbs[slot].ttb1.store(wrong,Ordering::Release);
+            assert_eq!(reader.check_adopted_bindings(),Err(EIO));
+            u.lock().ttbs[slot].ttb1.store(if slot==4 {expected} else {0},Ordering::Release);
+        }
+        binding.lock().active_users=0;
+        drop(bound);
+        drop(VmInner{id:42,binding,uat_inner:u.clone(),page_table:UatPageTable::new()});
+        assert_eq!(reader.check_adopted_bindings(),Ok(()));
+        assert_eq!(u.lock().ttbs[4].ttb1.load(Ordering::Acquire),0);
+        assert_eq!(ROOT_FREES.load(Ordering::Relaxed),1);
+        drop((reader,backend));
+        assert_eq!(ROOT_FREES.load(Ordering::Relaxed),2);
+        drop(u);
+        assert_eq!(ROOT_FREES.load(Ordering::Relaxed),2+usize::from(!reserved));
+    }
+}
+'''.replace('__ALLOCATE__',allocation.replace('UatPageTable::new(', 'UatPageTable::try_alloc('))
+upper = upper.replace('__READER__',reader)
+source=pre+handoff+mid+raii+inner+models+map_drop+pages+bindings+helpers+bind+vm+upper+main
 (OUT/'check-mmu-retention.rs').write_text(source)
-subprocess.run(rustc() + ['--edition','2021',str(OUT/'check-mmu-retention.rs'),'-o',str(OUT/'check-mmu-retention')],check=True)
+subprocess.run(rustc() + ['--edition','2021','--cfg','CONFIG_DRM_ASAHI_G16',str(OUT/'check-mmu-retention.rs'),'-o',str(OUT/'check-mmu-retention')],check=True)
 r=subprocess.run([str(OUT/'check-mmu-retention')],capture_output=True,text=True)
 print(r.stdout,end='');print(r.stderr,end='');(OUT/'mmu-retention-tests.log').write_text(r.stdout+r.stderr)
 (OUT/'mmu-retention-tests.json').write_text(json.dumps({'status':'pass'if r.returncode==0 else'fail','coverage':'Actual shared Rust Drop/bind/PPL methods with std ownership and mocked hardware; no hardware qualification','output':r.stdout},indent=2)+'\n')

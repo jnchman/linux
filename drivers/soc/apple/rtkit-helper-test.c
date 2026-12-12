@@ -162,7 +162,9 @@ static void rtkh_shmem_dma_alloc(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, bfr.size, 0x4000);
 	memset(bfr.buffer, 0xa5, bfr.size);
 
-	dma_free_coherent(ctx->dev, bfr.size, bfr.buffer, bfr.iova);
+	apple_rtkit_helper_shmem_destroy(&ctx->helper, &bfr);
+	KUNIT_EXPECT_NULL(test, bfr.buffer);
+	apple_rtkit_helper_shmem_destroy(&ctx->helper, &bfr);
 }
 
 static void rtkh_shmem_sram_inside(struct kunit *test)

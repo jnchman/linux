@@ -15,7 +15,7 @@
 //! published, or `g16_repoll_us` (8) while a ready prefix waits for record consumption or a
 //! post-event receipt tail did not settle, with a 1-jiffy delayed-work backup.
 
-use core::sync::atomic::Ordering;
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use kernel::{
     bindings, c_str, debugfs, fmt, impl_has_hr_timer,
@@ -73,9 +73,105 @@ impl HrTimerCallback for Shared {
     }
 }
 
+/// Software intervals between the first publication and last retirement.
+/// An interval crossing a discontinuity has no trustworthy idle fraction.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Activity {
+    since: u64,
+    generation: (u64, u64, u64),
+    healthy: bool,
+    idle: bool,
+    covered_ns: u64,
+    idle_ns: u64,
+    unknown_ns: u64,
+    drains: u64,
+    last_drain_ns: u64,
+    attempts: u64,
+    refused: u64,
+}
+
+impl Activity {
+    pub(super) fn new(now: u64) -> Self {
+        Self {
+            since: now,
+            healthy: true,
+            idle: true,
+            ..Self::default()
+        }
+    }
+
+    fn edge(&mut self, now: u64, idle: bool, healthy: bool, generation: (u64, u64, u64)) {
+        let elapsed = now.saturating_sub(self.since);
+        if healthy && self.healthy && generation == self.generation {
+            self.covered_ns = self.covered_ns.saturating_add(elapsed);
+            if self.idle {
+                self.idle_ns = self.idle_ns.saturating_add(elapsed);
+            }
+        } else {
+            self.unknown_ns = self.unknown_ns.saturating_add(elapsed);
+        }
+        self.since = now;
+        self.idle = idle;
+        self.healthy = healthy;
+        self.generation = generation;
+    }
+
+    fn submit(&mut self, refused: bool) {
+        self.attempts = self.attempts.saturating_add(1);
+        self.refused = self.refused.saturating_add(u64::from(refused));
+    }
+}
+
+#[derive(Clone, Copy)]
+enum PollReason {
+    Drain,
+    Decay,
+    Backstop,
+    Startup,
+    Housekeeping,
+    Backup,
+}
+
+const REASONS: [&str; 6] = [
+    "drain",
+    "decay",
+    "backstop",
+    "startup",
+    "housekeeping",
+    "backup",
+];
+
+/// Delayed work coalesces. Attribute executions to the latest observed request,
+/// separately from requests and independently of actual CPU wakeups.
+#[derive(Default)]
+pub(super) struct PollCounts {
+    reason: AtomicU32,
+    requested: [AtomicU64; REASONS.len()],
+    executed: [AtomicU64; REASONS.len()],
+    pub(super) feed_requests: AtomicU64,
+}
+
+impl PollCounts {
+    fn request(&self, reason: PollReason) {
+        self.requested[reason as usize].fetch_add(1, Ordering::Relaxed);
+        self.reason.store(reason as u32, Ordering::Relaxed);
+    }
+
+    pub(super) fn execute(&self) {
+        let index = self.reason.load(Ordering::Relaxed) as usize;
+        self.executed[index].fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 /// Compact POD snapshot of `Firmware` counters taken under `Shared::state` so debugfs
 /// formatting runs completely off-lock.
 struct StatsSnapshot {
+    activity: Activity,
+    observations: [u64; 4],
+    polls: [(u64, u64); REASONS.len()],
+    feed_requests: u64,
+    clpc_property: bool,
+    pmp_property: bool,
     failed: bool,
     failed_errno: i32,
     degraded: bool,
@@ -118,9 +214,9 @@ fn stats_show(shared: &Arc<Shared>, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     // device mutex across allocation, VM registry locking, or text formatting.
     let slot = KBox::<StatsSnapshot>::new_uninit(GFP_KERNEL).map_err(|_| fmt::Error)?;
     let snapshot = {
-        let state = shared.state.lock();
+        let mut state = shared.state.lock();
         state
-            .as_deref()
+            .as_deref_mut()
             .map(|firmware| slot.write(firmware.snapshot_stats()))
     };
     match snapshot {
@@ -130,26 +226,26 @@ fn stats_show(shared: &Arc<Shared>, f: &mut fmt::Formatter<'_>) -> fmt::Result {
 }
 
 impl Shared {
-    /// Schedules a delayed poll while idle so DVFS utilization decays to S1 and a held CLPC
-    /// memory/fabric floor expires cleanly after all flights drain.
+    /// Finish reporting the drain, then let utilization and cooling decay on their own cadences.
     fn arm_idle_power_poll(self: &Arc<Self>, firmware: &Firmware) {
         if firmware.recovery.failed().is_some() {
             return;
         }
-        let delay_ns = if firmware.power.clpc_holding() {
-            super::power::policy::CLPC_IDLE_HOLD_NS
+        let (reason, delay_ns) = if firmware.power.needs_drain_poll() {
+            (PollReason::Drain, super::power::policy::CLPC_IDLE_HOLD_NS)
         } else if firmware.power.utilization.decaying() {
-            super::power::policy::WINDOW_NS
+            (PollReason::Decay, super::power::policy::WINDOW_NS)
         } else if firmware.power.backstop_releasing() {
-            super::power::policy::ZONE_RELEASE_NS
+            (PollReason::Backstop, super::power::policy::ZONE_RELEASE_NS)
         } else {
             let ms = firmware.power.startup_poll_ms();
             if ms == 0 {
                 return;
             }
-            u64::from(ms) * 1_000_000
+            (PollReason::Startup, u64::from(ms) * 1_000_000)
         };
-        self.mod_poll(kernel::time::msecs_to_jiffies((delay_ns / 1_000_000) as u32).max(1));
+        let delay = kernel::time::msecs_to_jiffies((delay_ns / 1_000_000) as u32).max(1);
+        self.request_poll(reason, delay);
     }
 
     /// Queues the backup poll for idle housekeeping that a pass skipped inside its cadence, at
@@ -161,7 +257,10 @@ impl Shared {
         }
         let elapsed = now_ns().wrapping_sub(firmware.last_housekeeping_ns);
         let ms = HOUSEKEEPING_NS.saturating_sub(elapsed).div_ceil(1_000_000) as u32;
-        self.mod_poll(kernel::time::msecs_to_jiffies(ms).max(1));
+        self.request_poll(
+            PollReason::Housekeeping,
+            kernel::time::msecs_to_jiffies(ms).max(1),
+        );
     }
 
     /// One poll pass (the poll work item).
@@ -430,6 +529,7 @@ impl Shared {
             let mut state = self.state.lock();
             let firmware = state.as_deref_mut().ok_or(ENODEV)?;
             let res = self.submit_locked(firmware, job, &mut done);
+            firmware.activity.submit(res.is_err());
             let allow_stage = firmware.recovery.failed().is_none()
                 && !firmware.engine.frozen
                 && !self.sleeping.load(Ordering::Acquire);
@@ -463,6 +563,7 @@ impl Shared {
             match state.as_deref_mut() {
                 Some(firmware) => {
                     let res = self.submit_locked(firmware, job, &mut done);
+                    firmware.activity.submit(res.is_err());
                     let allow_stage = firmware.recovery.failed().is_none()
                         && !firmware.engine.frozen
                         && !self.sleeping.load(Ordering::Acquire);
@@ -533,7 +634,12 @@ impl Shared {
     }
 
     /// Publishes the active flight depth for lock-free completion worker placement.
-    fn sync_active_flights(&self, firmware: &Firmware) {
+    fn sync_active_flights(&self, firmware: &mut Firmware) {
+        if firmware.activity.idle {
+            if let Some(first) = firmware.engine.oldest() {
+                firmware.activity = firmware.activity_at(first.published_ns, false);
+            }
+        }
         self.active_flights
             .store(firmware.engine.flights.len() as u32, Ordering::Release);
     }
@@ -590,6 +696,11 @@ impl Shared {
     /// Queues the backup poll on `system_highpri_wq` after `delay` jiffies, or moves an already
     /// pending one to that expiry.
     fn mod_poll(self: &Arc<Self>, delay: Jiffies) {
+        self.request_poll(PollReason::Backup, delay);
+    }
+
+    fn request_poll(self: &Arc<Self>, reason: PollReason, delay: Jiffies) {
+        self.poll_counts.request(reason);
         // SAFETY: The closure returns false only when `mod_delayed_work_on` found the work
         // already pending (it then only modified its timer), so the queue keeps the reference
         // it took when it was queued; otherwise the work is queued and owns this reference.
@@ -1895,6 +2006,9 @@ impl Firmware {
         if self.engine.flights.is_empty() {
             // Drained: a gap until the next publication.
             self.engine.stats.idle_from_ns = now_ns();
+            self.activity = self.activity_at(self.engine.stats.idle_from_ns, true);
+            self.activity.last_drain_ns = self.engine.stats.idle_from_ns;
+            self.activity.drains = self.activity.drains.saturating_add(1);
             self.power.utilization.idle(self.engine.stats.idle_from_ns);
             self.power.note_clpc_idle(self.engine.stats.idle_from_ns);
             self.power.report_work(false);
@@ -2407,10 +2521,46 @@ impl Firmware {
         }
     }
 
+    fn activity_at(&self, now: u64, idle: bool) -> Activity {
+        let shared = &self.session.shared;
+        let generation = (
+            shared.sleep_epoch.load(Ordering::Acquire),
+            self.recovery.recoveries,
+            self.events.invalidations,
+        );
+        let healthy = !shared.sleeping.load(Ordering::Acquire)
+            && !shared.crashed.load(Ordering::Acquire)
+            && !shared.orphaned.load(Ordering::Acquire)
+            && !self.events.stats_suspended
+            && !self.events.stats_quarantined
+            && !self.events.observation_unknown
+            && !self.recovery.needs_repoll()
+            && !self.new_recovery()
+            && self.recovery.failed().is_none()
+            && !self.engine.frozen;
+        let mut activity = self.activity;
+        activity.edge(now, idle, healthy, generation);
+        activity
+    }
+
     /// Captures a compact POD snapshot of `aurora-g16/stats` counters under `Shared::state`.
-    fn snapshot_stats(&self) -> StatsSnapshot {
+    fn snapshot_stats(&mut self) -> StatsSnapshot {
+        self.activity = self.activity_at(now_ns(), self.engine.flights.is_empty());
         let (recoveries, hang_kills) = self.recovery_counts();
+        let counts = &self.session.shared.poll_counts;
+        let node = self.session.dev.fwnode();
         StatsSnapshot {
+            activity: self.activity,
+            observations: self.events.observations,
+            polls: core::array::from_fn(|i| {
+                (
+                    counts.requested[i].load(Ordering::Relaxed),
+                    counts.executed[i].load(Ordering::Relaxed),
+                )
+            }),
+            feed_requests: counts.feed_requests.load(Ordering::Relaxed),
+            clpc_property: node.is_some_and(|n| n.property_present(c_str!("apple,clpc"))),
+            pmp_property: node.is_some_and(|n| n.property_present(c_str!("apple,pmp"))),
             failed: self.recovery.failed().is_some(),
             failed_errno: self.recovery.failed().map_or(0, Error::to_errno),
             degraded: self.recovery.unavailable.iter().any(Option::is_some),
@@ -2493,6 +2643,29 @@ impl StatsSnapshot {
             "publications: compute {} render {}",
             s.publications[0], s.publications[1]
         )?;
+        let a = &self.activity;
+        writeln!(
+            f,
+            "software_activity: covered_ns {} idle_ns {} unknown_ns {} drains {} last_drain_ns {}",
+            a.covered_ns, a.idle_ns, a.unknown_ns, a.drains, a.last_drain_ns
+        )?;
+        writeln!(
+            f,
+            "software_demand: submit_attempts {} refused {} feed_requests {} clpc_dt {} pmp_dt {}",
+            a.attempts,
+            a.refused,
+            self.feed_requests,
+            u8::from(self.clpc_property),
+            u8::from(self.pmp_property)
+        )?;
+        let [active, gated, stopped, errors] = self.observations;
+        writeln!(
+            f,
+            "power_observations: active {active} gated {gated} stopped {stopped} errors {errors}"
+        )?;
+        for (reason, (requests, runs)) in REASONS.iter().zip(self.polls) {
+            writeln!(f, "poll_{reason}: requests {requests} runs {runs}")?;
+        }
         let (live, handles) = vms.counts();
         writeln!(f, "vm_bindings: live {} handles {}", live, handles)?;
         writeln!(f, "epoch_budget_waits: {}", super::budget::waits())?;

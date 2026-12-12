@@ -867,6 +867,8 @@ static void cft_test_resume(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, apple_soc_cpufreq_resume(ctx->policy), 0);
 	KUNIT_EXPECT_EQ(test, priv->expected_pstate, 9);
 	KUNIT_EXPECT_FALSE(test, priv->transition_failed);
+	/* No frequency can be published for an unmapped command. */
+	KUNIT_EXPECT_EQ(test, ctx->policy->cur, 600000U);
 
 	/* A busy cluster has no state to adopt yet. */
 	priv->transition_failed = true;
@@ -874,6 +876,35 @@ static void cft_test_resume(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, apple_soc_cpufreq_resume(ctx->policy), 0);
 	KUNIT_EXPECT_EQ(test, priv->expected_pstate, 9);
 	KUNIT_EXPECT_TRUE(test, priv->transition_failed);
+	KUNIT_EXPECT_EQ(test, ctx->policy->cur, 600000U);
+
+	/* Everest wakes at the alias of its lowest OPP after firmware sleep. */
+	ctx = cft_setup(test, &soc_t6031_info, 4);
+	ctx->table[0].driver_data = 2;
+	ctx->table[0].frequency = 1092000;
+	ctx->policy->cur = ctx->table[1].frequency;
+	cft_set_cmd(ctx->regs, 1);
+	pm_suspend_clear_flags();
+	KUNIT_EXPECT_EQ(test, apple_soc_cpufreq_resume(ctx->policy), 0);
+	KUNIT_EXPECT_EQ(test, ctx->policy->cur, ctx->table[1].frequency);
+	KUNIT_EXPECT_EQ(test, ctx->priv->expected_pstate, 4U);
+
+	pm_set_resume_via_firmware();
+	KUNIT_EXPECT_EQ(test, apple_soc_cpufreq_resume(ctx->policy), 0);
+	KUNIT_EXPECT_EQ(test, ctx->policy->cur, 1092000U);
+	KUNIT_EXPECT_EQ(test, ctx->priv->expected_pstate, 1U);
+	KUNIT_EXPECT_EQ(test, cft_cmd(ctx->regs), 1ULL);
+
+	cft_set_cmd(ctx->regs, 7);
+	KUNIT_EXPECT_EQ(test, apple_soc_cpufreq_resume(ctx->policy), 0);
+	KUNIT_EXPECT_EQ(test, ctx->policy->cur, ctx->table[2].frequency);
+
+	/* The core reconciles non-fast-switch policies at governor restart. */
+	ctx->policy->fast_switch_enabled = false;
+	cft_set_cmd(ctx->regs, 4);
+	KUNIT_EXPECT_EQ(test, apple_soc_cpufreq_resume(ctx->policy), 0);
+	KUNIT_EXPECT_EQ(test, ctx->priv->expected_pstate, 4U);
+	KUNIT_EXPECT_EQ(test, ctx->policy->cur, ctx->table[2].frequency);
 
 	/* A SoC that does not verify expects nothing. */
 	ctx = cft_setup(test, &soc_t8112_info, 4);

@@ -387,6 +387,7 @@ struct ThermalProbe {
     zone_mc: i64,
     zone_limits: Option<policy::ZoneLimits>,
     zone_err: Option<Error>,
+    zone_reconfirm: bool,
     observed_at_publish: Vec<(u32, [u32; 3], bool)>,
     events: Vec<&'static str>,
 }
@@ -406,6 +407,7 @@ impl ThermalProbe {
             zone_mc: 0,
             zone_limits: None,
             zone_err: None,
+            zone_reconfirm: false,
             observed_at_publish: vec![],
             events: vec![],
         }
@@ -485,7 +487,8 @@ impl Firmware {
             } else {
                 (t.zone_mc, t.zone_limits)
             };
-            t.zone_backstop.sample(now, t.zone_seq, mc, limits, sensor_err);
+            let reconfirm = std::mem::take(&mut t.zone_reconfirm);
+            t.zone_backstop.sample_cached(now, t.zone_seq, mc, limits, sensor_err, reconfirm);
         }
         let ceiling = policy::cooling_ceiling(policy::TOP_DEFAULT, t.zone_backstop.level());
         let limit = policy::limit(policy::TOP_DEFAULT, ceiling, policy::TOP_DEFAULT);
@@ -1046,7 +1049,13 @@ mod fence {
 #[derive(Copy,Clone)]struct Order{engine:usize,sequence:u64,wait_through:[Option<u64>;2]}
 struct QueueBehindJob{id:u32,vm:Arc<Vm>,queue:Arc<Queue>,progress:Progress,commands:Vec<Command>,order:Order,extra_orders:Vec<Order>,dependency:Result,resources:Resources,fw_waits:Vec<fence::FwWait>}
 impl QueueBehindJob{
-    fn check_command_dependencies(&self,_index:u32)->Result{self.dependency}
+    __RENDER_DEPENDENCIES_RETIRED__
+    fn check_command_dependencies(&self,index:u32)->Result{
+        self.dependency?;
+        let order=self.command_order(index).ok_or(EIO)?;
+        if !self.render_dependencies_retired(&order) {return Err(EAGAIN);}
+        Ok(())
+    }
     fn command_order(&self,index:u32)->Option<Order>{
         if !self.extra_orders.is_empty() {
             self.extra_orders.get(index as usize).copied()
@@ -1346,7 +1355,13 @@ mod queue_behind_scope {
             pools:QueueBehindPools{exhausted:false,can_pipeline:true,block_pipeline_vm:None},
         };
         assert!(!pr.can_queue_behind(&mk(2,q1.clone(),true,Some(1),None)));
-        assert!(pr.can_queue_behind(&mk(2,q1.clone(),false,Some(1),None)));
+        // NO_QUERY_ACCESS does not remove a render data dependency.
+        let copy=mk(2,q1.clone(),false,Some(1),None);
+        assert!(!pr.can_queue_behind(&copy));
+        pr.graph.render.fw_stamp[1].val.set(0x200);
+        assert!(!pr.can_queue_behind(&copy));
+        q1.completed[command::RENDER].store(1,Ordering::Release);
+        assert!(pr.can_queue_behind(&copy));
         assert!(pr.can_queue_behind(&mk(2,q1.clone(),true,None,None)));
     }
     #[test]fn render_queues_behind_same_vm_and_coexists_with_compute_while_blocking_initbm(){
@@ -1828,6 +1843,19 @@ mod queue_behind_scope {
             assert_eq!(t.observed_at_publish, vec![(1, [100, 100, 100], true)]);
             assert_eq!(t.events, vec!["service_power:S1", "report_publishing", "publish_prefix"]);
         }
+
+        // A fault followed by a fresh cool poll still clamps the first publication.
+        let (mut fw_cool, now) = settled_idle(vec![job(7, false, 0, Ok(()))], vec![(Ok(()), true)]);
+        let now = now + 1_250_000_000;
+        CLOCK.with(|c| c.set(now));
+        let t = fw_cool.power.thermal.as_mut().unwrap();
+        t.zone_seq += 2;
+        t.zone_ns = now;
+        t.zone_reconfirm = true;
+        assert_eq!(fw_cool.publish_checked(&mut done), Ok(()));
+        let t = fw_cool.power.thermal.as_ref().unwrap();
+        assert_eq!(t.observed_at_publish, vec![(1, [100, 100, 100], true)]);
+        assert_eq!(t.events, vec!["service_power:S1", "report_publishing", "publish_prefix"]);
 
         // 3. Stale cached reading (> 3 s) while idle clamps to S1 before publish_prefix_into.
         let (mut fw_stale, mut now) = settled_idle(vec![job(3, false, 0, Ok(()))], vec![(Ok(()), true)]);
@@ -2424,6 +2452,28 @@ mod queue_behind_scope {
         assert_eq!(host.choose_compute_pipe(&q2, &vm1, no_w, u64::MAX, false, false), Some(0));
         assert!(host.has_compute_pipe_for_vm(&vm1, u64::MAX, false));
         assert_eq!(host.choose_compute_pipe(&q2, &vm2, no_w, u64::MAX, false, false), Some(1));
+        // G15C has 16 disjoint workqueues and one active pipe per VM.
+        for id in 2..=17 {
+            let vm=Arc::new(Vm{id,status:Status(AtomicU32::new(0)),slot:id as u32});
+            let q=Queue::new(0,2);
+            let pipe=host.choose_compute_pipe(&q,&vm,no_w,u64::MAX,false,true);
+            if id==17 {
+                assert_eq!(pipe,None);
+                assert!(!host.has_compute_pipe_for_vm(&vm,u64::MAX,false));
+                break;
+            }
+            let pipe=pipe.unwrap();
+            assert!(host.engine.flights.iter().all(|f| f.compute_pipe as usize!=pipe));
+            host.engine.flights.push(QueueBehindFlight{mesh_output:false,render_pair:0,
+                job:mk(id as u32,vm.clone(),q.clone(),1),group:vec![],first:0,count:1,
+                computes:1,renders:0,compute_pipe:pipe as u8,rt_compute:false,compute_uma_mask:0,
+                published_ns:1,target:0x100,cstamp:[0x100;16],r_ta_stamp:[0;16],
+                r_fs_stamp:[0;16],fs_target:0,initbm:false,has_timestamps:false,
+                doomed:false,recovery_suspect:false});
+            assert_eq!(host.choose_compute_pipe(&q,&vm,no_w,u64::MAX,false,true),Some(pipe));
+            assert_eq!(host.choose_compute_pipe(&q1,&vm1,no_w,u64::MAX,false,true),Some(0));
+        }
+        host.engine.flights.truncate(1);
         VM_COMPUTE_PIPES.with(|p| p.set(sizes::MAX_VM_COMPUTE_PIPES));
         // Cross-VM compute leases its own disjoint pipe (never shares VM1's active pipe 0).
         assert_eq!(host.choose_compute_pipe(&q2, &vm2, no_w, u64::MAX, false, false), Some(1));
@@ -2635,8 +2685,12 @@ mod queue_behind_scope {
         // Cross-queue render wait resolves q1's FS stamp 0x200.
         assert_eq!(host.wait_stamp_for(&c2_wait_q1,command::RENDER,None),Ok(Some(WaitTarget{stamp:0x200,initbm:false,pair:0})));
         // query_access compute waiting via fw_waits on a timestamped q1 flight must wait to retire;
-        // non-query compute queues directly behind q1 in firmware.
+        // even a non-query dispatch must wait for its render prefix.
         assert!(!host.can_queue_behind(&c2_query_wait_q1));
+        assert!(!host.can_queue_behind(&c2_wait_q1));
+        host.graph.render.fw_stamp[1].val.set(0x200);
+        assert!(!host.can_queue_behind(&c2_wait_q1));
+        q1.completed[command::RENDER].store(1,Ordering::Release);
         assert!(host.can_queue_behind(&c2_wait_q1));
         // Once q1 retires, fw_waits resolves to no barriers.
         q1.completed[command::COMPUTE].store(1,Ordering::Release);
@@ -3383,6 +3437,12 @@ mod compute_horizon_scope {
             },
             recovery: RecState { last_retired },
         };
+        // A missing or conflicting ASID hint cannot assign guilt from unfinished
+        // stamps alone. Explicit snapshot attribution must still work afterwards.
+        let mut guilty=0;
+        fw.recovery_prepare_suspects(st(0,0,0,0),16,None,|_|guilty+=1).unwrap();
+        assert_eq!(guilty,0);
+        assert!(fw.engine.flights.iter().all(|f|f.recovery_suspect && !f.doomed));
         assert!(fw.recovery_prepare(1, 16, 0x100, st(0, 0, 0, 0)).is_ok());
         assert_eq!(fw.recovery_prepare_suspects(st(0, 0, 0, 0), 16, Some(2), |_| {}), Ok(()));
         assert!(!fw.engine.flights[0].doomed);
@@ -3834,6 +3894,11 @@ for token, declaration in {
     if token in ('__RENDER_PAIR_FOR__', '__RENDER_HANDOFF_PAIR__'):
         text = re.sub(r'(?<![:\w])sizes::', 'crate::hw::sizes::', text)
     harness = harness.replace(token, text.replace("super::command::", "crate::command::").replace("super::recovery::", "crate::recovery::").replace("super::hw::", "crate::hw::").replace("super::resources::", "crate::resources::").replace("super::queue::QueueState", "crate::Queue").replace("super::vm::VmState", "crate::Vm").replace("super::fence::", "crate::fence::"))
+harness = harness.replace(
+    '__RENDER_DEPENDENCIES_RETIRED__',
+    item_in(job_src, 'fn render_dependencies_retired(')
+    .replace('super::command::', 'crate::command::').replace('&QueueState', '&Queue'),
+)
 unit = output / 'publication.rs'
 unit.write_text(harness)
 log = ''

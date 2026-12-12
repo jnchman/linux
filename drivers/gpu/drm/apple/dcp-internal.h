@@ -98,6 +98,7 @@ bool dcp_typec_relink(struct apple_dcp *dcp);
 bool dcp_typec_sink_relink(struct apple_dcp *dcp);
 void dcp_typec_fw_hotplug(struct apple_dcp *dcp, bool connected);
 void dcp_typec_claim(struct apple_dcp *dcp);
+void dcp_typec_claim_locked(struct apple_dcp *dcp, u32 fw_unplugs);
 u32 dcp_typec_fw_unplugs(struct apple_dcp *dcp);
 void dcp_typec_end_unplugged_for_sleep(struct apple_dcp *dcp);
 

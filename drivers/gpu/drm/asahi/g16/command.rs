@@ -153,9 +153,9 @@ impl Order {
     }
 
     /// A same-engine command cannot jump a hole in its queue's published frontier.
-    /// Cross-engine dependencies may also follow published predecessors via hardware
-    /// ring barriers (FS -> CDM and CDM -> TA) while same-VM work pipelines; cross-VM
-    /// switches, InitBM and timestamp query accesses still drain to completion.
+    /// This is the publication frontier only. Job checks render retirement for both
+    /// local and converted waits before admitting compute. Render can still follow
+    /// published compute via CDM -> TA barriers.
     pub(crate) fn ready(&self, completed: [u64; 2], published: [u64; 2]) -> bool {
         let frontier = [
             published[RENDER].max(completed[RENDER]),

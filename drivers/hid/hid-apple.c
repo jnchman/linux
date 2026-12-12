@@ -124,6 +124,8 @@ struct apple_sc {
 	unsigned long quirks;
 	unsigned int fn_on;
 	unsigned int fn_found;
+	bool iso_swap;
+	DECLARE_BITMAP(pressed_fn, KEY_CNT);
 	DECLARE_BITMAP(pressed_numlock, KEY_CNT);
 	struct timer_list battery_timer;
 	struct apple_sc_backlight *backlight;
@@ -286,16 +288,6 @@ static const struct apple_key_translation apple_fn_keys[] = {
 	{ }
 };
 
-static const struct apple_key_translation apple_fn_keys_minimal[] = {
-	{ KEY_BACKSPACE, KEY_DELETE },
-	{ KEY_ENTER,	KEY_INSERT },
-	{ KEY_UP,	KEY_PAGEUP },
-	{ KEY_DOWN,	KEY_PAGEDOWN },
-	{ KEY_LEFT,	KEY_HOME },
-	{ KEY_RIGHT,	KEY_END },
-	{ }
-};
-
 static const struct apple_key_translation powerbook_fn_keys[] = {
 	{ KEY_BACKSPACE, KEY_DELETE },
 	{ KEY_F1,	KEY_BRIGHTNESSDOWN,     APPLE_FLAG_FKEY },
@@ -447,21 +439,23 @@ static int hidinput_apple_event(struct hid_device *hid, struct input_dev *input,
 {
 	struct apple_sc *asc = hid_get_drvdata(hid);
 	const struct apple_key_translation *trans, *table;
+	bool internal = hid->bus == BUS_HOST || hid->bus == BUS_SPI;
+	unsigned int mode = READ_ONCE(fnmode);
 	bool do_translate;
 	u16 code = usage->code;
 	unsigned int real_fnmode;
 
-	if (fnmode == 3) {
+	if (mode == 3) {
 		if (asc->quirks & APPLE_DISABLE_FKEYS)
 			real_fnmode = 4;
 		else if (asc->quirks & APPLE_IS_NON_APPLE)
 			real_fnmode = 2;
 		else
 			real_fnmode = 1;
-	} else if (fnmode == FKEYS_IGNORE) {
+	} else if (mode == FKEYS_IGNORE) {
 		real_fnmode = 2;
 	} else {
-		real_fnmode = fnmode;
+		real_fnmode = mode;
 	}
 
 	if (swap_fn_leftctrl) {
@@ -471,11 +465,19 @@ static int hidinput_apple_event(struct hid_device *hid, struct input_dev *input,
 			code = trans->to;
 	}
 
-	if (iso_layout > 0 || (iso_layout < 0 && (asc->quirks & APPLE_ISO_TILDE_QUIRK) &&
-			hid->country == HID_COUNTRY_INTERNATIONAL_ISO)) {
-		trans = apple_find_translation(apple_iso_keyboard, code);
+	trans = apple_find_translation(apple_iso_keyboard, code);
+	if (usage->type == EV_KEY && trans) {
+		/* Keep the same mapping until both keys have been released. */
+		if (!test_bit(KEY_GRAVE, input->key) && !test_bit(KEY_102ND, input->key)) {
+			int layout = READ_ONCE(iso_layout);
 
-		if (trans)
+			/* In ignore mode xkeyboard-config handles the internal layout. */
+			asc->iso_swap = layout > 0 ||
+				(layout < 0 && (asc->quirks & APPLE_ISO_TILDE_QUIRK) &&
+				 hid->country == HID_COUNTRY_INTERNATIONAL_ISO &&
+				 !(internal && mode == FKEYS_IGNORE));
+		}
+		if (asc->iso_swap)
 			code = trans->to;
 	}
 
@@ -499,7 +501,8 @@ static int hidinput_apple_event(struct hid_device *hid, struct input_dev *input,
 	if (code == KEY_FN)
 		asc->fn_on = !!value;
 
-	if (real_fnmode) {
+	/* A mode change must not strand a key pressed with translation enabled. */
+	if (real_fnmode || internal) {
 		switch (hid->bus) {
 		case BUS_HOST:
 		case BUS_SPI:
@@ -509,10 +512,10 @@ static int hidinput_apple_event(struct hid_device *hid, struct input_dev *input,
 				table = macbookpro_dedicated_esc_fn_keys;
 				break;
 			default:
-				if (fnmode == FKEYS_IGNORE)
-					table = apple_fn_keys_minimal;
-				else
-					table = magic_keyboard_2021_and_2024_fn_keys;
+				table = magic_keyboard_2021_and_2024_fn_keys;
+				/* Keep F-key entries for matching releases only. */
+				if (mode == FKEYS_IGNORE)
+					real_fnmode = 4;
 				break;
 			}
 			break;
@@ -573,12 +576,15 @@ static int hidinput_apple_event(struct hid_device *hid, struct input_dev *input,
 			bool from_is_set = test_bit(trans->from, input->key);
 			bool to_is_set = test_bit(trans->to, input->key);
 
+			/* A separately pressed target does not belong to this key. */
+			if (internal)
+				to_is_set &= test_bit(trans->from, asc->pressed_fn);
+
 			if (from_is_set)
 				code = trans->from;
 			else if (to_is_set)
 				code = trans->to;
-
-			if (!(from_is_set || to_is_set)) {
+			else if (real_fnmode && (!internal || value)) {
 				if (trans->flags & APPLE_FLAG_FKEY) {
 					switch (real_fnmode) {
 					case 1:
@@ -606,6 +612,10 @@ static int hidinput_apple_event(struct hid_device *hid, struct input_dev *input,
 				if (do_translate)
 					code = trans->to;
 			}
+
+			if (internal)
+				__assign_bit(trans->from, asc->pressed_fn,
+					     value && code == trans->to);
 		}
 
 		if (asc->quirks & APPLE_NUMLOCK_EMULATION &&
@@ -749,7 +759,6 @@ static void apple_setup_input(struct input_dev *input)
 
 	/* Enable all needed keys */
 	apple_setup_key_translation(input, apple_fn_keys);
-	apple_setup_key_translation(input, apple_fn_keys_minimal);
 	apple_setup_key_translation(input, powerbook_fn_keys);
 	apple_setup_key_translation(input, powerbook_numlock_keys);
 	apple_setup_key_translation(input, apple_iso_keyboard);
@@ -1017,11 +1026,6 @@ static int apple_probe(struct hid_device *hdev,
 	if ((id->bus == BUS_SPI || id->bus == BUS_HOST) && id->vendor == SPI_VENDOR_ID_APPLE &&
 	    hdev->type != HID_TYPE_SPI_KEYBOARD)
 		return -ENODEV;
-
-	// key remapping will happen in xkeyboard-config so ignore
-	// APPLE_ISO_TILDE_QUIRK
-	if ((id->bus == BUS_SPI || id->bus == BUS_HOST) && fnmode == FKEYS_IGNORE)
-		quirks &= ~APPLE_ISO_TILDE_QUIRK;
 
 	asc = devm_kzalloc(&hdev->dev, sizeof(*asc), GFP_KERNEL);
 	if (asc == NULL) {

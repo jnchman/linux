@@ -1937,6 +1937,13 @@ static int apple_soc_cpufreq_resume(struct cpufreq_policy *policy)
 				 now, priv->expected_pstate);
 		priv->expected_pstate = now;
 		priv->transition_failed = false;
+		/*
+		 * Governor restart skips updating policy->cur for fast-switch
+		 * policies. Account for the accepted request before schedutil
+		 * starts using the cluster again.
+		 */
+		if (READ_ONCE(policy->fast_switch_enabled))
+			apple_soc_cpufreq_publish_cur(priv, now, true);
 	}
 	raw_spin_unlock_irqrestore(&priv->lock, flags);
 

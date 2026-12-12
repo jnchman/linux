@@ -3,7 +3,7 @@
 """Internal panel policy and real TimingElements parser, without hardware."""
 import copy
 import struct
-from common import block
+from common import block, source_defines
 import rate
 
 
@@ -353,6 +353,100 @@ int main(void)
     dcp_indicator_swap_reset(&dcp);
     assert(!dcp.camera_ind.slot.presented.mask);
     assert(!dcp.camera_ind.slot.pending.mask);
+    return 0;
+}
+'''
+
+
+def v27_edr_precision(root):
+    """Check the v27 brightness and scale together against host binary64."""
+    apple = root / 'drivers/gpu/drm/apple'
+    template = (apple / 'iomfb_template.c').read_text()
+    header = (apple / 'dcp-edr.h').read_text()
+    header = '\n'.join(line for line in header.splitlines() if not line.startswith('#include'))
+    header = header.replace('static inline ', 'static inline __attribute__((unused)) ')
+    return r'''
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <string.h>
+typedef uint32_t u32;
+typedef uint64_t u64;
+typedef int64_t ktime_t, s64;
+#define U32_MAX UINT32_MAX
+#define GENMASK_ULL(h,l) ((1ULL << ((h)+1)) - 1)
+#define min(a,b) ((a)<(b)?(a):(b))
+#define min_t(t,a,b) min((t)(a),(t)(b))
+#define clamp(x,l,h) ((x)<(l)?(l):min(x,h))
+#define clamp_t(t,x,l,h) clamp((t)(x),(t)(l),(t)(h))
+#define div_u64(a,b) ((a)/(b))
+#define div64_u64(a,b) ((a)/(b))
+#define mul_u64_u64_shr(a,b,s) ((u64)(((__uint128_t)(a)*(b))>>(s)))
+#define READ_ONCE(x) (x)
+#define WRITE_ONCE(x,v) ((x)=(v))
+#define ktime_get() 0
+#define ktime_us_delta(a,b) ((a)-(b))
+#define mod_delayed_work(...) ((void)0)
+struct apple_dcp {
+    struct { u32 peak_nits, edr_ceiling; } panel;
+    u32 edr_hm, edr_sdr;
+    bool output_edr, edr_sent, edr_restart, edr_ramping, v27_blm_edr;
+    ktime_t edr_step;
+};
+struct dcp_swap_v27 {
+    u64 brightness_nits, edr_scale, edr_headroom, bl_limit;
+    unsigned char bl_flags[6], brightness_update;
+};
+''' + header + '\n' + block(template, 'static void dcp_edr_prepare_v27(') + r'''
+static double decode(u64 bits)
+{
+    double value;
+    memcpy(&value, &bits, sizeof(value));
+    return value;
+}
+
+static void check(u32 sdr, u32 previous)
+{
+    struct apple_dcp d = {.panel = {1600, 8000}, .output_edr = true, .edr_hm = previous};
+    struct dcp_swap_v27 swap = {0};
+
+    dcp_edr_prepare_v27(&d, &swap, true, sdr);
+    if (!sdr) {
+        assert(!swap.brightness_update && !swap.edr_scale && !d.edr_ramping);
+        return;
+    }
+    assert(swap.brightness_update && swap.bl_flags[2] && swap.bl_flags[4]);
+    u32 hm = d.edr_hm;
+    u32 mnits = sdr * hm;
+    assert(hm >= 1000 && hm <= 8000 && mnits <= 1600000);
+    assert(decode(swap.edr_scale) == 1000.0 / hm);
+    assert(decode(swap.edr_headroom) == hm / 1000.0);
+    assert(swap.bl_flags[1] == (mnits * 13 > 4000000));
+    if (swap.bl_flags[1])
+        assert(decode(swap.bl_limit) == mnits * 13 / 10000.0);
+    assert(decode(swap.brightness_nits) == mnits / 1000.0);
+    double white = decode(swap.brightness_nits) * decode(swap.edr_scale);
+    assert(white > sdr - 1e-9 && white < sdr + 1e-9);
+}
+
+int main(int argc, char **argv)
+{
+    assert(argc == 2);
+    if (!strcmp(argv[1], "low")) {
+        check(0, 1998);
+        check(1, 1998);
+    } else if (!strcmp(argv[1], "limit")) {
+        /* One minimum ramp step gives 307.8 nits, then 307.6. */
+        check(200, 1538);
+        check(200, 1537);
+    } else {
+        assert(!strcmp(argv[1], "sweep"));
+        for (u32 sdr = 1; sdr <= 500; sdr++) {
+            check(sdr, 1000);
+            check(sdr, 3172);
+            check(sdr, 8000);
+        }
+    }
     return 0;
 }
 '''
@@ -799,6 +893,8 @@ int main(void)
     assert(m[0].mode.vsync_start == 1911 && m[0].mode.vsync_end == 1919 && m[0].mode.vtotal == 1961);
     assert(!dcp_notch_add_twins(&m, &n, 64, &panel));
     assert(n == 2 && panel == 1864 && dcp_notch_twin_count(m, n) == 1);
+    assert(m[0].rate == m[1].rate && m[0].range_source == m[1].range_source);
+    assert(m[0].swap_paced == m[1].swap_paced && m[0].vrr == m[1].vrr);
     assert(!m[0].notch_free && m[1].notch_free && m[0].notch_twin && !m[1].notch_twin);
     /* get_modes() gives the twin its physical height: adj-height-mm, else scaled by rows. */
     assert(m[0].mode.height_mm == 212 && m[1].mode.height_mm == 212);
@@ -1185,6 +1281,173 @@ int main(void) {
     return 0;
 }
 '''
+
+
+def hdmi_converter(root):
+    """Queue an IRQ_HPD or another HBR3 training window during a sink RPC."""
+    source = (root / 'drivers/gpu/drm/apple/dcp-hdmi.c').read_text()
+    defines = '\n'.join(source_defines(source))
+    functions = '\n'.join(block(source, key) for key in (
+        'static bool dcp_hdmi_early(', 'static bool dcp_hdmi_link_up(',
+        'static int dcp_hdmi_sink_irq(', 'static void dcp_hdmi_work(',
+        'void dcp_hdmi_link_configured('))
+    return defines + r"""
+#include <assert.h>
+#include <errno.h>
+#include <stdbool.h>
+#include <stddef.h>
+typedef unsigned int u32;
+#define LINK_RATE_HBR3 30
+#define DCP_FIRMWARE_V_26_6_DESKTOP 26
+#define READ_ONCE(x) (x)
+#define WRITE_ONCE(x,y) ((x)=(y))
+#define atomic_xchg(x,y) __atomic_exchange_n(x,y,__ATOMIC_RELAXED)
+#define cmpxchg(p,v,n) do { if (*(p)==(v)) *(p)=(n); } while (0)
+#define dev_dbg(...) ((void)0)
+#define dev_info(...) ((void)0)
+#define dev_warn_ratelimited(...) ((void)0)
+#define container_of(p,t,m) ((t *)((char *)(p) - offsetof(t,m)))
+#define to_delayed_work(w) (w)
+#define time_before(a,b) ((long)((a)-(b)) < 0)
+#define msecs_to_jiffies(x) (x)
+#define dcp_hdmi_port_attached(d) true
+struct work_struct { int delay; };
+struct apple_connector { bool connected; };
+struct apple_epic_service { int unused; };
+struct dcp_hdmi {
+    struct apple_dcp *dcp;
+    struct work_struct work;
+    int pulses;
+    unsigned long poll_until;
+    bool unsupported, announced;
+};
+struct apple_dcp {
+    struct apple_connector *connector;
+    struct dcp_hdmi *hdmi;
+    bool active, active_typec_route, crashed;
+    int fw_compat;
+    struct { bool enabled, connected; struct apple_epic_service *service; } dptxport[1];
+};
+static unsigned long jiffies = 10;
+static struct dcp_hdmi hdmi = { .work.delay = -1 };
+static int inject, calls, status;
+#define mod_delayed_work(q,w,d) ((w)->delay=(d))
+#define queue_delayed_work(q,w,d) do { if ((w)->delay < 0) (w)->delay=(d); } while (0)
+void dcp_hdmi_link_configured(struct apple_dcp *dcp, u32 rate);
+static int afk_service_call(struct apple_epic_service *s, int group, int cmd,
+                            void *tx, int n, int pad, void *rx, int m, int tail)
+{
+    assert(s && group == 8 && cmd == 9 && pad == 16 && tail == 16);
+    calls++;
+    if (inject == 1) {
+        hdmi.pulses++;
+        mod_delayed_work(NULL, &hdmi.work, 0);
+    } else if (inject == 2) {
+        dcp_hdmi_link_configured(hdmi.dcp, LINK_RATE_HBR3);
+    }
+    return status;
+}
+""" + functions + r"""
+static void run(int event, int next)
+{
+    inject = event;
+    hdmi.work.delay = -1;
+    dcp_hdmi_work(&hdmi.work);
+    assert(hdmi.work.delay == next);
+}
+
+int main(void)
+{
+    struct apple_epic_service service;
+    struct apple_dcp dcp = { .hdmi = &hdmi, .dptxport = {{true, true, &service}} };
+
+    hdmi.dcp = &dcp;
+    dcp_hdmi_link_configured(&dcp, 20);
+    run(0, -1);
+    assert(!calls);
+    dcp_hdmi_link_configured(&dcp, LINK_RATE_HBR3);
+    assert(hdmi.work.delay == 0 && hdmi.poll_until == 10010);
+    run(0, 100);
+    run(1, 0);
+    assert(hdmi.pulses == 1);
+    run(0, 100);
+    assert(!hdmi.pulses && calls == 3);
+    jiffies++;
+    run(2, 0);
+    assert(hdmi.poll_until == 10011);
+    dcp.active_typec_route = true;
+    run(0, 100);
+    assert(calls == 4);
+    dcp.active_typec_route = false;
+    jiffies = hdmi.poll_until;
+    run(0, -1);
+    assert(calls == 4);
+    hdmi.pulses++;
+    run(0, -1);
+    assert(calls == 5);
+    status = -EINVAL;
+    dcp_hdmi_link_configured(&dcp, LINK_RATE_HBR3);
+    run(0, -1);
+    assert(hdmi.unsupported && !hdmi.poll_until && calls == 6);
+    return 0;
+}
+"""
+
+
+def hdmi_colors(root):
+    """Run mixed valid and partial BT.2020 catalogues through the wire parser."""
+    fixture = rate.parser_fixture(root)
+    color = fixture['color']
+    timing = fixture['timing']
+    sdr = color(1, 1, 8, 0, 10)
+    pq = color(2, 5, 10, 2, 7, encoding=3, dynamic=1)
+    rgb = color(3, 8, 10, 2, 9)
+    malformed = dict(rgb, Depth=13)
+    partial = dict(sdr, ID=4, Depth=12)
+    del partial['Colorimetry']
+
+    def fast(colors, unsafe=(), dsc=()):
+        return dict(timing(10, 3840, 2160, 120, False, 100), ColorModes=colors,
+                    UnsafeColorElementIDs=list(unsafe), DSCRequiredColorElementIDs=list(dsc))
+
+    catalog = [
+        fast([sdr, pq, malformed]),
+        fast([malformed, sdr, pq]),
+        fast([sdr, partial, rgb], unsafe=(1, 3, 4)),
+        fast([sdr, partial, pq], unsafe=(1, 2)),
+        fast([sdr, rgb, pq], dsc=(3,)),
+        fast([sdr, dict(pq, DownstreamFormat={'PixelEncoding': 1})]),
+    ]
+    raw = bytearray(struct.pack('<I', 0xd3))
+    fixture['wire'](catalog, raw)
+    fixture['epoch'] = block(fixture['epoch'], 'struct dcp_metadata_ticket {') + ';\n'
+    parser = ''.join(fixture[k] for k in ('prefix', 'metadata', 'epoch', 'header',
+                                          'edid_header', 'parser'))
+    return parser + 'static const u8 catalog[] = {' + ','.join(map(str, raw)) + r"""};
+int main(void)
+{
+    for (int dsc = 0; dsc <= 1; dsc++) {
+        struct dcp_parse_ctx ctx;
+        unsigned int count;
+        assert(!parse(catalog, sizeof(catalog), &ctx));
+        ctx.pq_dsc = dsc;
+        struct dcp_display_mode *m = enumerate_modes(&ctx, &count, 600, 330, 0, false, false);
+        assert(!IS_ERR(m) && count == 6);
+        assert(drm_mode_vrefresh(&m[0].mode) == 120);
+        for (int i = 0; i < 2; i++) {
+            assert(m[i].nr_colors == 2);
+            assert(m[i].pq.score == 5 && m[i].pq.id == 2);
+        }
+        /* A partial entry cannot raise the wire budget or prove safe SDR. */
+        assert(m[2].sdr_unsafe_max_bpp == 24 && m[2].pq.score < 0);
+        assert(!m[3].sdr_usable && m[3].sdr_unsafe && m[3].pq.score < 0);
+        assert(m[4].pq.id == (dsc ? 3 : 2) && m[4].pq_dsc == dsc);
+        assert(m[5].pq.id == 2 && m[5].pq.format == DCP_COLOR_FORMAT_YCBCR420);
+        free(m);
+    }
+    return 0;
+}
+"""
 
 
 def hdr_metadata(root):
@@ -1798,3 +2061,271 @@ int main(void)
     return 0;
 }
 """
+
+
+def edr_blank_restart(root):
+    """Use the real v27 swap submission and acceptance callbacks with a fake clock."""
+    apple = root / 'drivers/gpu/drm/apple'
+    template = (apple / 'iomfb_template.c').read_text()
+    edr = (apple / 'dcp-edr.h').read_text()
+    edr = '\n'.join(line for line in edr.splitlines() if not line.startswith('#include'))
+    edr = edr.replace('static inline ', 'static inline __attribute__((unused)) ')
+    return r'''
+#include <assert.h>
+#include <errno.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <string.h>
+typedef uint32_t u32;
+typedef uint64_t u64;
+typedef int64_t s64, ktime_t;
+#define U32_MAX UINT32_MAX
+#define GENMASK_ULL(h,l) ((1ULL << ((h)+1)) - 1)
+#define min(a,b) ((a)<(b)?(a):(b))
+#define min_t(t,a,b) min((t)(a),(t)(b))
+#define clamp(x,l,h) ((x)<(l)?(l):min(x,h))
+#define clamp_t(t,x,l,h) clamp((t)(x),(t)(l),(t)(h))
+#define div_u64(a,b) ((a)/(b))
+#define div64_u64(a,b) ((a)/(b))
+#define mul_u64_u64_shr(a,b,s) ((u64)(((__uint128_t)(a)*(b))>>(s)))
+#define DCP_FW_H17(v) 1
+#define DCP_FW_VERSION(a,b,c) a
+#define DCP_FW_DESKTOP_26(v) 0
+#define DCP_FW_VER 27
+#define DCP_FW_NAME(x) x
+#define DCP_FW_SWAP(d) ((d)->request)
+#define DCP_IOMFB_METHODS_H17G 3
+#define dcp_has_panel(d) true
+#define dcp_is_ext26(d) 0
+#define READ_ONCE(x) (x)
+#define WRITE_ONCE(x,y) ((x)=(y))
+#define ktime_get() fake_time
+#define ktime_us_delta(a,b) ((a)-(b))
+#define mod_delayed_work(...) (++ticks)
+#define iomfb_present_has_surface_h17p(r) ((r)->surface)
+#define iomfb_apply_backlight_h17p(...) true
+#define iomfb_serialize_present_h17p(...)
+#define iomfb_serialize_present_v27(w,r) memset(w,0,sizeof(*(w)))
+#define iomfb_serialize_present_v27_a407(w,r) memset(w,0,sizeof(*(w)))
+#define get_unaligned_le64(p) 0
+#define dcp_external_stamp_submit(...)
+#define dcp_present_submit(d,id,ok) ((void)(id),0)
+#define dcp_present_rejected(d)
+#define dcp_present_retires(d) false
+#define dcp_present_failed(d)
+#define dcp_unarm_retained_framebuffers(...)
+#define dcp_drm_crtc_vblank(...)
+#define dev_err(...)
+#define dcp_notch_scanned_out(...)
+#define dcp_swap_complete_id(...)
+#define dcp_swap_time() fake_time
+#define dcp_swap_watchdog_arm(d)
+#define dcp_push(d,o,m,n,r,p,cb,c) do { payload=(void *)(p); size=(n); } while(0)
+struct dcp_swap_v27 {
+    u64 brightness_nits, edr_scale, edr_headroom, bl_limit;
+    unsigned char bl_flags[6], brightness_update;
+};
+struct dcp_swap_submit_req_v27 { struct dcp_swap_v27 swap; };
+struct dcp_swap_submit_req_v27_a407 { struct dcp_swap_v27 swap; u32 extra; };
+struct dcp_swap_submit_req_h17p { bool surface; struct { u32 swap_id; } swap; };
+struct dcp_swap_submit_resp { u32 ret; };
+struct apple_dcp {
+    struct { int iomfb_method_profile; } hw;
+    struct { u32 peak_nits, edr_ceiling; } panel;
+    struct { unsigned char swap[1024]; } present_h17p;
+    struct dcp_swap_submit_req_v27_a407 present_v27_a407;
+    struct dcp_swap_submit_req_v27 present_v27;
+    struct dcp_swap_submit_req_h17p request;
+    u32 edr_sdr, edr_hm, edr_present_sdr, ext26_early_id;
+    bool output_edr, edr_sent, edr_restart, edr_ramping, v27_blm_edr, v27_a407, ext26_early_complete;
+    ktime_t edr_step, swap_start, swap_submit_timestamp, ext26_rx_ns, ext26_early_ns;
+};
+typedef void (*dcp_callback_t)(struct apple_dcp *, void *, void *);
+static ktime_t fake_time;
+static unsigned ticks, size;
+static struct dcp_swap_v27 *payload;
+''' + edr + '\n' + '\n'.join(block(template, marker) for marker in (
+        'static void dcp_edr_prepare_v27(', 'static void dcp_swap_submit(',
+        'static void dcp_swapped(')) + r'''
+static void submit(struct apple_dcp *d, u32 nits, bool surface, u32 status)
+{
+    struct dcp_swap_submit_resp response = {.ret = status};
+    d->edr_present_sdr = nits;
+    d->request.surface = surface;
+    dcp_swap_submit(d, false, &d->request, dcp_swapped, NULL);
+    assert(size == (d->v27_a407 ? sizeof(d->present_v27_a407) : sizeof(d->present_v27)));
+    dcp_swapped(d, &response, NULL);
+}
+int main(void)
+{
+    for (int layout = 0; layout < 2; layout++) {
+        struct apple_dcp d = {.v27_a407 = layout, .panel = {1600, 8000},
+            .output_edr = true, .edr_hm = 7000, .edr_sdr = 200, .edr_restart = true};
+        fake_time = 100000;
+        ticks = 0;
+        submit(&d, 200, false, 0);
+        assert(d.edr_restart && !ticks);
+        submit(&d, 0, true, 0);
+        assert(d.edr_restart && !d.edr_ramping && !ticks && d.edr_hm == 7000);
+        submit(&d, 200, true, 1);
+        assert(d.edr_restart);
+        fake_time += 100000;
+        submit(&d, 200, true, 0);
+        assert(!d.edr_restart && d.edr_ramping && d.edr_hm == 1066);
+        assert(payload->edr_scale == dcp_binary64_ratio(1000, 1066));
+        assert(payload->edr_headroom == dcp_binary64_ratio(1066, 1000));
+        u32 times[] = {0, 8333, 41667, 50000, 100000};
+        for (unsigned i = 0; i < 5; i++) {
+            u32 prev = d.edr_hm;
+            fake_time += times[i];
+            submit(&d, 200, true, 0);
+            assert(d.edr_hm > prev && d.edr_hm <= prev * 1067 / 1000 + 1);
+        }
+        u32 prev = d.edr_hm;
+        submit(&d, 100, true, 0);
+        assert(d.edr_hm == 2 * prev);
+        d.output_edr = false;
+        for (unsigned i = 0; i < 64 && d.edr_hm; i++) {
+            fake_time += 50000;
+            submit(&d, 100, true, 0);
+        }
+        assert(!d.edr_hm && !d.edr_ramping && !d.edr_sent && payload->bl_flags[4]);
+        assert(payload->edr_headroom == dcp_binary64_ratio(1, 1));
+        submit(&d, 100, true, 0);
+        assert(!payload->bl_flags[4]);
+        for (u32 n = 307; n <= 308; n++) {
+            d.edr_hm = 1000;
+            d.edr_sent = true;
+            submit(&d, n, true, 0);
+            assert(payload->bl_flags[1] == (n == 308));
+        }
+    }
+    return 0;
+}
+'''
+
+
+def mini_led_settle(root):
+    """Exercise the standing-frame references, generation and replay budget."""
+    apple = root / 'drivers/gpu/drm/apple'
+    source = (apple / 'iomfb.c').read_text()
+    header = (apple / 'dcp-internal.h').read_text()
+    return r'''
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stddef.h>
+typedef uint32_t u32;
+typedef uint64_t u64, dma_addr_t;
+struct work_struct { int unused; };
+struct drm_framebuffer { int pins; };
+static unsigned kicks;
+#define container_of(p,t,m) ((t *)((char *)(p) - offsetof(t,m)))
+#define to_delayed_work(p) (p)
+#define iomfb_backlight_kick(d) (++kicks)
+struct dcp_rect { int unused; };
+struct dcp_surface { int unused; };
+struct iomfb_v27_idle_tx { u64 gen; bool requeue; };
+struct dcp_swap_submit_resp_v27 { u32 ret; };
+struct apple_dcp {
+    struct { struct work_struct edr_tick; } iomfb;
+    unsigned fw_compat, boot_rate;
+    bool main_display, output_edr, edr_hm, edr_ramping;
+    struct { bool v27_idle_cache; } hw;
+    struct { bool has_mini_led; } panel;
+    bool v27_blm_edr, v27_idle_closed, v27_blm_pending_valid, v27_blm_valid;
+    bool v27_idle_pending_valid, v27_idle_template_valid, v27_idle_unavailable;
+    bool v27_idle_swap_pending, v27_blm_swap_pending;
+    u64 v27_idle_gen, v27_blm_pending_iova, v27_blm_iova;
+    unsigned v27_blm_rem, v27_blm_hz, v27_blm_pending_hz, v27_blm_swaps, v27_idle_swap_id;
+    unsigned long v27_idle_deadline, v27_blm_next;
+    struct drm_framebuffer *v27_blm_pending_fb, *v27_blm_fb, *v27_blm_inflight_fb;
+    struct dcp_surface v27_blm_pending_surf, v27_blm_surf;
+    struct dcp_rect v27_blm_pending_src, v27_blm_pending_dst, v27_blm_src_rect, v27_blm_dst_rect;
+};
+static unsigned long jiffies, due;
+#define DCP_FIRMWARE_V_27_0 27
+#define dcp_has_panel(d) true
+#define READ_ONCE(x) (x)
+#define WRITE_ONCE(x,y) ((x)=(y))
+#define msecs_to_jiffies(x) (x)
+#define max_t(t,a,b) ((a)>(b)?(a):(b))
+#define DIV_ROUND_UP(a,b) (((a)+(b)-1)/(b))
+#define time_before(a,b) ((a)<(b))
+#define mod_delayed_work(w,q,t) (due = jiffies+(t))
+#define cancel_delayed_work(w) (due=0)
+#define cancel_delayed_work_sync(w) (due=0)
+#define iomfb_v27_idle_surface_span(s,n) true
+#define drm_framebuffer_get(f) (++(f)->pins)
+#define drm_framebuffer_put(f) assert(--(f)->pins>=0)
+#define spin_lock_irqsave(l,f) ((f)=0)
+#define spin_unlock_irqrestore(l,f) ((void)(f))
+#define mutex_lock(l)
+#define mutex_unlock(l)
+#define dev_warn_ratelimited(...)
+#define iomfb_uses_queue(d) false
+''' + '\n'.join(line for line in (header + '\n' + source).splitlines()
+               if line.startswith(('#define DCP_V27_PCC_STABILITY_THRESHOLD',
+                                   '#define DCP_V27_IDLE_CACHE_DELAY_MS'))) + '\n' + '\n'.join(
+        block(header, 'static inline bool ' + name + '(') for name in (
+            'dcp_v27_idle_cache_supported', 'dcp_v27_blm_settle_supported')) + '\n'.join(
+        block(source, marker) for marker in (
+            'static void iomfb_edr_tick(', 'static unsigned int iomfb_v27_blm_step_ms(', 'void iomfb_v27_blm_on_present(',
+            'void iomfb_v27_blm_on_displayed(', 'void iomfb_v27_blm_kick(',
+            'void iomfb_v27_idle_cache_cancel(', 'bool iomfb_v27_idle_cache_swap_complete(',
+            'static void iomfb_v27_blm_swapped(')) + r'''
+static void frame(struct apple_dcp *d, struct drm_framebuffer *fb)
+{
+    struct dcp_rect rect = {};
+    struct dcp_surface surf = {};
+    iomfb_v27_blm_on_present(d, fb, 1, &surf, &rect, &rect, 120, true);
+    assert(fb->pins == 1 && d->v27_blm_pending_fb == fb);
+    iomfb_v27_blm_on_displayed(d);
+}
+int main(void)
+{
+    struct apple_dcp d = {.fw_compat = 27, .main_display = true, .panel.has_mini_led = true};
+    struct drm_framebuffer a = {}, b = {};
+    struct dcp_swap_submit_resp_v27 ok = {};
+    struct iomfb_v27_idle_tx tx = {};
+    assert(!dcp_v27_idle_cache_supported(&d) && dcp_v27_blm_settle_supported(&d));
+    d.edr_ramping = true;
+    iomfb_edr_tick(&d.iomfb.edr_tick);
+    d.edr_ramping = false;
+    iomfb_edr_tick(&d.iomfb.edr_tick);
+    assert(kicks == 1);
+    frame(&d, &a);
+    assert(d.v27_blm_rem == 9 && due == 1000 && a.pins == 1);
+    for (unsigned i = 1; i <= 9; i++) {
+        jiffies = due;
+        due = 0;
+        tx.gen = d.v27_idle_gen;
+        d.v27_idle_swap_pending = d.v27_blm_swap_pending = true;
+        d.v27_idle_swap_id = i;
+        d.v27_blm_inflight_fb = &a;
+        drm_framebuffer_get(&a);
+        iomfb_v27_blm_swapped(&d, &ok, &tx);
+        assert(d.v27_blm_rem == 9-i && d.v27_blm_swaps == i);
+        assert(iomfb_v27_idle_cache_swap_complete(&d, i) && a.pins == 1);
+        assert(!iomfb_v27_idle_cache_swap_complete(&d, i));
+        assert(due == (i == 9 ? 0 : jiffies + 9));
+    }
+    iomfb_v27_blm_kick(&d);
+    assert(d.v27_blm_rem == 9);
+    tx.gen = d.v27_idle_gen;
+    frame(&d, &b);
+    assert(!a.pins && b.pins == 1);
+    iomfb_v27_blm_swapped(&d, &ok, &tx);
+    assert(d.v27_blm_rem == 9);
+    iomfb_v27_blm_swapped(&d, NULL, &tx);
+    assert(d.v27_blm_rem == 9);
+    iomfb_v27_idle_cache_cancel(&d);
+    assert(!a.pins && !b.pins && !due && d.v27_idle_closed);
+    d.output_edr = d.v27_blm_edr = true;
+    frame(&d, &a);
+    assert(!d.v27_blm_rem && !due);
+    iomfb_v27_idle_cache_cancel(&d);
+    assert(!a.pins && !b.pins);
+    return 0;
+}
+'''

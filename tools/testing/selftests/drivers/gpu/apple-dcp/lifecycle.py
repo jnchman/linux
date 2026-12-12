@@ -1023,11 +1023,14 @@ def poweroff_replug(root):
     crtc_poweroff = apple_function(root, 'dcp_crtc_poweroff') or ''
     keep_dptx = apple_function(root, 'dcp_typec_keep_dptx_on_dpms') or ''
     panel_predicate = apple_function(root, 'dcp_h17g_panel') or ''
-    claim = apple_function(root, 'dcp_typec_claim')
+    claim = apple_function(root, 'dcp_typec_claim_locked')
     assert claim and 'dcp->crtc_unplugs = dcp->typec_unplugs;' in claim
     iomfb = (root / 'drivers/gpu/drm/apple/iomfb.c').read_text()
     modeset = block(iomfb, iomfb.index('static int dcp_crtc_modeset('))
-    assert 'dcp_typec_claim(dcp);' in modeset
+    assert 'dcp_typec_claim_locked(dcp, fw_unplugs);' in modeset
+    assert modeset.index('mutex_lock(&dcp->hpd_mutex)') < modeset.index('dcp_mode_finish(')
+    assert modeset.index('dcp_mode_finish(') < modeset.index('dcp_typec_claim_locked(')
+    assert modeset.index('dcp_typec_claim_locked(') < modeset.index('mutex_unlock(&dcp->hpd_mutex)')
 
     return r'''
 #include <assert.h>
@@ -2647,3 +2650,329 @@ int main(void)
     checker = block(desktop, 'static bool iomfb_check_callback_exact_v26_6_desktop(')
     alias = '\n#define iomfb_check_callback_v26_6_desktop iomfb_check_callback_exact_v26_6_desktop\n'
     return prefix + checker + alias + source[start:end] + suffix
+
+def adaptive_result(root):
+    """Exercise the selection, post-mode queue and final session claim."""
+    apple = root / 'drivers/gpu/drm/apple'
+    source = (apple / 'iomfb.c').read_text()
+    template = (apple / 'iomfb_template.c').read_text()
+    header = (apple / 'iomfb-state.h').read_text()
+    state = header[header.index('struct dcp_mode_state {'):header.index('static inline void dcp_mode_set_valid')]
+    state += block(header, 'static inline bool dcp_mode_invalidate(')
+    state += block(header, 'static inline unsigned int\ndcp_mode_apply_hotplug(')
+    state += block(header, 'static inline unsigned int\ndcp_mode_finish(')
+    finish = source[source.index('/* Serialize the final generation check'):
+                    source.index('/* An external mode set that failed')]
+    claim = apple_function(root, 'dcp_typec_claim_locked')
+    select = source[source.index('struct iomfb_modeset_rpc {'):source.index('int dcp_push_try(')]
+    select += block(source, 'void iomfb_external_hdr_hint_values(')
+    select += block(template, 'static int dcp_external_hdr_hints(')
+    select += block(template, 'static int dcp_v27_set_cm_mode(')
+    branch = block(template, 'if (keep_mode || DCP_FW_NAME(dcp_fw27_keep_panel_mode)')
+    start = template.index(branch)
+    branch = template[start:template.index('#else', start)]
+    dither = block(template, 'if (dcp->fw_compat == DCP_FIRMWARE_V_27_0 && !dcp_has_panel(dcp) && !paired &&')
+    h17p = block(template, template.index('if (dcp->hw.iomfb_method_profile ==', template.index(
+        'The external H17P display reports a link')))
+    return r'''
+#include <assert.h>
+#include <errno.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stddef.h>
+#include <stdlib.h>
+typedef uint32_t u32;
+typedef uint64_t u64;
+#define U32_MAX UINT32_MAX
+struct kref { int n; };
+struct completion { unsigned n; };
+struct apple_dcp;
+struct iomfb_transaction {
+    void (*start)(struct apple_dcp *, struct iomfb_transaction *);
+    void (*release)(struct iomfb_transaction *);
+};
+struct dcp_set_digital_out_mode_req { u32 color_mode_id, timing_mode_id; };
+struct dcp_set_parameter_dcp { u32 param, value[8], count; };
+enum { dcpep_set_parameter_dcp, dcpep_set_digital_out_mode, dcpep_v27_cm_mode_a007 };
+struct dcp_method_entry { char tag[4]; };
+struct iomfb_property { u32 id, value; };
+#define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
+#define guard(x) fake_guard
+#define fake_guard(x) ((void)(x))
+typedef int spinlock_t;
+#define BIT(n) (1u << (n))
+#define spin_lock_irqsave(l,f) do { (f) = 0; assert(!(*(l))++); } while (0)
+#define spin_unlock_irqrestore(l,f) do { (void)(f); assert((*(l))-- == 1); } while (0)
+#define mutex_lock(l) assert(!(*(l))++)
+#define mutex_unlock(l) assert((*(l))-- == 1)
+#define lockdep_assert_held(l) assert(*(l) == 1)
+#define dcp_typec_fw_unplugs(d) ((d)->fw_unplugs)
+''' + state + r'''
+struct apple_dcp {
+    struct dcp_mode_state mode_state;
+    int hpd_mutex;
+    struct { bool connected; } *connector;
+    u64 crtc_unplugs, typec_unplugs;
+    u32 crtc_fw_unplugs, fw_unplugs;
+    bool hdmi_link_settled;
+    bool vrr_enabled, output_pq, pq_cm_mode0, panel, typec;
+    u64 typec_generation;
+    int fw_compat;
+    struct { int iomfb_method_profile; } hw;
+    struct { bool uncertain; } vrr_floor;
+    int fixed_connector_type, connector_type;
+    bool clamshell;
+#define DRM_MODE_CONNECTOR_eDP 1
+#define DRM_MODE_CONNECTOR_USB 2
+    struct dcp_set_digital_out_mode_req mode;
+    struct dcp_method_entry v27_methods[3];
+};
+#define container_of(p,t,m) ((t *)((char *)(p) - offsetof(t,m)))
+#define kzalloc_obj(x) calloc(1, sizeof(x))
+#define kfree(p) do { freed++; free(p); } while (0)
+#define kref_init(k) ((k)->n = 1)
+#define kref_get(k) ((k)->n++)
+#define kref_put(k,f) do { if (!--(k)->n) f(k); } while (0)
+#define init_completion(c) ((c)->n = 0)
+#define complete(c) do { completed++; assert(++(c)->n == 1); } while (0)
+#define wait_for_completion_timeout(c,t) ((c)->n)
+#define READ_ONCE(x) (x)
+#define WRITE_ONCE(x,y) ((x) = (y))
+#define get_unaligned_le32(x) (*(u32 *)(x))
+#define dcp_call_context(d,oob) 0
+#define iomfb_uses_queue(d) queued
+#define DCP_FW_NAME(x) x
+#define dcp_fw27_keep_panel_mode(d) inherit
+#define dcp_peer_modeset_v27(...) peer
+#define dcp_peer_needs_pair_v27(...) false
+static int peer = -EOPNOTSUPP;
+static bool inherit, queued, reject;
+static int replace_at = -1;
+static unsigned cm_calls;
+static int cm_result;
+static unsigned dispatches, lose_at, swap_at, hints;
+#define dcp_methods (dcp->v27_methods)
+#define DCP_FIRMWARE_V_27_0 27
+#define DCP_IOMFB_METHODS_H17P_EXTERNAL 2
+#define DCP_IOMFB_METHODS_H17G 3
+#define dcp_is_typec_output(d) ((d)->typec)
+#define dcp_has_panel(d) ((d)->panel)
+#define dev_warn(...)
+#define dev_err(...)
+#define dev_info(...)
+enum reply { OK, REFUSE, EMPTY, UNSENT, LATE, UNWRITTEN };
+static enum reply replies[2];
+static unsigned digital, params, completed, freed;
+static struct iomfb_transaction *pending;
+static void (*late)(struct apple_dcp *, void *, void *);
+static void *saved;
+static int dcp_push_context(struct apple_dcp *d, int ctx, const struct dcp_method_entry *method,
+                            u32 len, u32 out,
+                            void *in, void (*cb)(struct apple_dcp *, void *, void *),
+                            void *cookie, bool unwind)
+{
+    int which = method - d->v27_methods;
+    if (which == dcpep_v27_cm_mode_a007) {
+        assert(unwind && !out && len == 4 && !*(u32 *)in);
+        cm_calls++;
+        if (cm_result)
+            return cm_result;
+        cb(d, in, cookie);
+        return 0;
+    }
+    if (which == dcpep_set_parameter_dcp && ((struct dcp_set_parameter_dcp *)in)->count == 1) {
+        struct dcp_set_parameter_dcp *p = in;
+        u32 ok = 0;
+        assert(unwind && out == 4 && len == 40);
+        assert(p->param == (hints ? 6 : 3) && ++hints <= 2);
+        cb(d, &ok, cookie);
+        return 0;
+    }
+    enum reply reply = replies[which];
+    u32 status = reply == REFUSE ? 1 : reply == UNWRITTEN ? U32_MAX : 0;
+    assert(unwind && out == 4);
+    if (which) {
+        assert(len == 8 && ++digital == 1);
+    } else {
+        struct dcp_set_parameter_dcp *p = in;
+        assert(len == 40 && p->param == 15 && p->count == 3 && ++params == 1);
+    }
+    if (replace_at == which)
+        d->typec_generation++;
+    if (reply == UNSENT)
+        return -EBUSY;
+    if (reply == LATE) {
+        late = cb;
+        saved = cookie;
+    } else {
+        cb(d, reply == EMPTY ? NULL : &status, cookie);
+    }
+    return 0;
+}
+static int iomfb_queue(struct apple_dcp *d, struct iomfb_transaction *tx)
+{
+    if (reject)
+        return -EBUSY;
+    dispatches++;
+    if (dispatches == lose_at)
+        d->mode_state.invalidated = true;
+    if (dispatches == swap_at)
+        d->typec_generation++;
+    tx->start(d, tx);
+    if (late)
+        pending = tx;
+    else
+        tx->release(tx);
+    return 0;
+}
+''' + select + claim + r'''
+static int finish_mode(struct apple_dcp *dcp, u64 generation, u32 fw_unplugs)
+{
+    unsigned int action;
+    bool typec = true;
+    int ret = 0;
+''' + finish + r'''
+    (void)action;
+    assert(!dcp->hpd_mutex && !dcp->mode_state.lock);
+    return ret;
+}
+static int hdmi_pq(struct apple_dcp *dcp, bool paired)
+{
+    int ret;
+    u64 generation = dcp->typec_generation;
+    bool cm_mode0 = false;
+    cm_calls = 0;
+    dcp->pq_cm_mode0 = false;
+''' + dither + r'''
+    dcp->pq_cm_mode0 = cm_mode0;
+    return 0;
+}
+#define release_wait_cookie(k) assert(!(k)->n)
+static int h17p_result(struct apple_dcp *dcp, bool replied, u32 status)
+{
+    struct { bool replied; u32 status; struct kref refcount; } w = {replied, status, {1}}, *cookie = &w;
+''' + h17p + r'''
+    return 0;
+}
+static int select_mode(struct apple_dcp *dcp, bool vrr, bool keep_mode)
+{
+    struct { bool vrr; u32 min_vrr; } timing = {true, 24U << 16}, *mode = &timing;
+    struct { bool color_mgmt_changed; } state = {0}, *crtc_state = &state;
+    bool paired __attribute__((unused)) = false;
+    bool selected = false;
+    int ret;
+    u64 generation = dcp->typec_generation;
+    digital = params = completed = freed = 0;
+''' + branch + r'''
+    if (selected)
+        dcp->vrr_floor.uncertain = false;
+    dcp->vrr_enabled = vrr;
+    return 0;
+}
+int main(void)
+{
+    struct apple_dcp d = {0};
+    for (int q = 0; q < 2; q++)
+    for (int enable = 0; enable < 2; enable++)
+    for (int a = OK; a <= UNWRITTEN; a++)
+    for (int b = OK; b <= UNWRITTEN; b++) {
+        u32 ok = 0;
+        queued = q;
+        d.vrr_enabled = !enable;
+        d.vrr_floor.uncertain = false;
+        replies[0] = a;
+        replies[1] = b;
+        bool issued = a == OK || (enable && a == REFUSE);
+        bool success = issued && b == OK;
+        assert((select_mode(&d, enable, false) == 0) == success);
+        assert(d.vrr_enabled == (success ? enable && a == OK : !enable));
+        if (late) {
+            assert(!freed && !completed);
+            late(&d, &ok, saved);
+            if (pending)
+                pending->release(pending);
+            pending = NULL;
+            late = NULL;
+        }
+        assert(params == 1 && digital == issued && completed == 1 && freed == 1);
+    }
+    d.fixed_connector_type = DRM_MODE_CONNECTOR_eDP;
+    d.vrr_enabled = true;
+    replies[1] = OK;
+    assert(!select_mode(&d, true, false) && !params && digital == 1 && !d.vrr_enabled);
+    d.clamshell = true;
+    d.connector_type = DRM_MODE_CONNECTOR_USB;
+    replies[0] = OK;
+    assert(!select_mode(&d, true, false) && params == 1 && digital == 1 && d.vrr_enabled);
+    for (replace_at = 0; replace_at <= 1; replace_at++) {
+        assert(select_mode(&d, false, false) == -ESTALE);
+        assert(digital == replace_at && completed == 1 && freed == 1);
+    }
+    replace_at = -1;
+    reject = true;
+    assert(select_mode(&d, true, false) == -EBUSY && freed == 1 && !completed);
+    assert(!select_mode(&d, false, true) && !digital && !params);
+    inherit = true;
+    assert(!select_mode(&d, false, false) && !digital && !params);
+    inherit = false;
+    peer = -EINVAL;
+    assert(select_mode(&d, true, false) == -EINVAL && !digital && !params);
+    d.hw.iomfb_method_profile = DCP_IOMFB_METHODS_H17P_EXTERNAL;
+    assert(h17p_result(&d, false, 0) == -EIO);
+    assert(!h17p_result(&d, true, 1));
+    d.fw_compat = DCP_FIRMWARE_V_27_0;
+    d.output_pq = true;
+    assert(!hdmi_pq(&d, false) && !cm_calls);
+    d.v27_methods[dcpep_v27_cm_mode_a007].tag[0] = 'A';
+    reject = false;
+    d.panel = true;
+    assert(!hdmi_pq(&d, false) && !cm_calls);
+    d.panel = false;
+    d.typec = true;
+    assert(!hdmi_pq(&d, false) && !cm_calls);
+    d.typec = false;
+    assert(!hdmi_pq(&d, true) && !cm_calls);
+    assert(!hdmi_pq(&d, false) && cm_calls == 1 && d.pq_cm_mode0);
+    cm_result = -EIO;
+    assert(hdmi_pq(&d, false) == -EIO && !d.pq_cm_mode0);
+    /* Invalidate after admission but before each queued hint or A007 starts. */
+    cm_result = 0;
+    for (unsigned i = 1; i <= 3; i++) {
+        for (int mux = 0; mux <= 1; mux++) {
+            lose_at = mux ? 0 : i;
+            swap_at = mux ? i : 0;
+            dispatches = hints = cm_calls = freed = completed = 0;
+            d.mode_state.invalidated = false;
+            int ret = dcp_external_hdr_hints(&d, d.typec_generation, true);
+            if (!ret)
+                ret = hdmi_pq(&d, false);
+            assert(ret == -ESTALE && hints == i - 1 && !cm_calls);
+            assert(dispatches == i && freed == i && completed == i);
+        }
+    }
+    d.mode_state.invalidated = false;
+    d.hw.iomfb_method_profile = DCP_IOMFB_METHODS_H17G;
+    assert(!hdmi_pq(&d, false) && !d.pq_cm_mode0);
+
+    /* A final loss after the last ACK must not claim a replacement session. */
+    for (int event = 0; event < 4; event++) {
+        struct apple_dcp link = {
+            .typec_generation = 7, .typec_unplugs = 3, .fw_unplugs = 5,
+            .vrr_enabled = true, .pq_cm_mode0 = true,
+        };
+        dcp_mode_begin(&link.mode_state);
+        if (event == 1)
+            link.typec_generation++;
+        if (event == 2)
+            link.fw_unplugs++;
+        if (event == 3)
+            dcp_mode_invalidate(&link.mode_state);
+        assert(finish_mode(&link, 7, 5) == (event ? -ESTALE : 0));
+        assert(link.mode_state.valid == !event && link.hdmi_link_settled == !event);
+        assert(link.vrr_enabled == !event && link.pq_cm_mode0 == !event);
+        assert(link.crtc_unplugs == (event ? 0 : 3));
+        assert(link.crtc_fw_unplugs == (event ? 0 : 5));
+    }
+    return 0;
+}
+'''

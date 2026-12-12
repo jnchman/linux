@@ -77,6 +77,13 @@ def main() -> int:
             "drop-register-qualified",
             "drop-sleep-guard",
             "drop-handoff-guard",
+            "allow-gated-clock",
+            "accept-stopped-clock",
+            "error-as-gate",
+            "held-as-gate",
+            "lose-gate",
+            "lose-cutoff",
+            "ignore-recovery",
         ),
     )
     args = ap.parse_args()
@@ -111,8 +118,12 @@ def main() -> int:
         )
         assert mutated != g16_stats_text
         g16_stats_text = mutated
+    elif args.mutation == "allow-gated-clock":
+        g16_stats_text = g16_stats_text.replace(" && !idle_power_off {", " {", 1)
+    elif args.mutation == "accept-stopped-clock":
+        g16_stats_text = g16_stats_text.replace("observed.filter(|&state| state != 0)", "observed", 1)
     elif args.mutation == "drop-handoff-guard":
-        fn = extract_block(boot_text, "pub(crate) fn gpu_powered")
+        fn = extract_block(boot_text, "pub(crate) fn observed_pstate")
         mutated_fn = fn.replace(
             "self.while_powered(regs::Regs::pstate)",
             "self.regs.pstate().map(Some)",
@@ -126,8 +137,9 @@ def main() -> int:
     t6030_powered_none = extract_chip_powered(hw_text, "t6030") == "None"
     probe_g16 = extract_block(driver_text, "pub(crate) fn probe_g16")
     read_firmware = extract_block(g16_stats_text, "fn read_firmware")
-    gpu_powered = extract_block(boot_text, "pub(crate) fn gpu_powered")
+    observed_pstate = extract_block(boot_text, "pub(crate) fn observed_pstate")
 
+    qualify_state = extract_block(g16_stats_text, "fn qualify_state")
     state_freqs_struct = extract_block(g17_stats_text, "pub(crate) struct StateFrequencies")
     state_freqs_impl = extract_block(g17_stats_text, "impl StateFrequencies")
     reports_pstate_fn = extract_block(g17_stats_text, "pub(crate) const fn reports_pstate")
@@ -137,8 +149,226 @@ def main() -> int:
 
     has_register_qualified = "crate::sysfs_exports::register_qualified(" in probe_g16
     has_sleep_guard = "self.0.sleeping.load(Ordering::Acquire)" in read_firmware
-    has_handoff_guard = "self.while_powered(regs::Regs::pstate)" in gpu_powered
+    has_handoff_guard = "self.while_powered(regs::Regs::pstate)" in observed_pstate
 
+    # Run the actual reader with a recovery notification delivered by the drain itself.
+    event = (ROOT / "drivers/gpu/drm/asahi/g16/event.rs").read_text()
+    recovery = (ROOT / "drivers/gpu/drm/asahi/g16/recovery.rs").read_text()
+    driver = (ROOT / "drivers/gpu/drm/asahi/g16/mod.rs").read_text()
+    poll = (ROOT / "drivers/gpu/drm/asahi/g16/poll.rs").read_text()
+    if args.mutation == "error-as-gate":
+        driver = driver.replace("Err(_) => PowerObservation::ReadError", "Err(_) => PowerObservation::Gated")
+    elif args.mutation == "held-as-gate":
+        driver = driver.replace("=> PowerObservation::Stopped", "=> PowerObservation::Gated")
+    elif args.mutation == "lose-gate":
+        driver = driver.replace("=> PowerObservation::Gated", "=> PowerObservation::Stopped")
+    elif args.mutation == "lose-cutoff":
+        event = event.replace("self.stats_cutoff = Some(producer);", "self.stats_cutoff = None;")
+    elif args.mutation == "ignore-recovery":
+        read_firmware = read_firmware.replace("|| firmware.new_recovery()", "")
+    activity = poll[poll.index("#[derive(Clone, Copy, Default)]\npub(super) struct Activity"):
+                    poll.index("/// Compact POD snapshot")].replace("pub(super)", "pub")
+    reader_test = r"""
+use std::sync::atomic::AtomicU32;
+@ACTIVITY@
+fn check_activity() {
+    let mut a = Activity::new(10);
+    a.submit(false);
+    a.submit(true);
+    a.edge(30, false, true, (0, 0, 0));
+    a.edge(70, true, true, (0, 0, 0));
+    a.edge(110, true, true, (1, 0, 0));
+    a.edge(130, true, true, (1, 1, 0));
+    a.edge(150, true, false, (1, 1, 1));
+    a.edge(160, true, true, (1, 1, 1));
+    a.edge(170, false, true, (1, 1, 1));
+    assert_eq!((a.attempts, a.refused), (2, 1));
+    assert_eq!((a.covered_ns, a.idle_ns, a.unknown_ns), (70, 30, 90));
+    let p = PollCounts::default();
+    p.request(PollReason::Drain);
+    p.request(PollReason::Decay);
+    p.execute();
+    assert_eq!(p.requested[0].load(Ordering::Relaxed), 1);
+    assert_eq!(p.executed[0].load(Ordering::Relaxed), 0);
+    assert_eq!(p.executed[1].load(Ordering::Relaxed), 1);
+}
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::cell::Cell;
+use telemetry::{Telemetry, STALE};
+mod engine { pub fn now_ns() -> u64 { 1 } }
+mod device { pub struct Device; }
+mod bindings { pub unsafe fn ktime_get() -> i64 { 1 } }
+fn mb() {}
+fn wmb() {}
+macro_rules! dev_warn { ($dev:expr, $($token:tt)*) => { let _ = $dev; } }
+type Result<T = (), E = ()> = std::result::Result<T, E>;
+const STATE_READ: usize = 0;
+const STATE_WRITE: usize = 1;
+const RING_SLOTS: u32 = 8;
+struct State { read: Cell<u32>, write: u32 }
+impl State {
+    fn r32(&self, addr: usize) -> Result<u32> {
+        Ok(if addr == STATE_READ { self.read.get() } else { self.write })
+    }
+    fn w32(&self, addr: usize, value: u32) -> Result {
+        assert_eq!(addr, STATE_READ);
+        self.read.set(value);
+        Ok(())
+    }
+}
+struct Ring { state: State, records: Vec<[u32; 18]> }
+impl Ring { fn stats_ring(&self) -> &Self { self } }
+struct Config { telemetry_protocol: Protocol }
+struct Shared { state: Lock, crashed: AtomicBool, orphaned: AtomicBool, sleeping: AtomicBool }
+struct Lock(std::cell::RefCell<Option<Box<Firmware>>>);
+impl Lock {
+    fn lock(&self) -> std::cell::RefMut<'_, Option<Box<Firmware>>> { self.0.borrow_mut() }
+}
+#[derive(Default)]
+struct Events {
+    observations: [u64; 4], invalidations: u64, observation_unknown: bool,
+    recovery_started_ns: Option<u64>, last_statistics: Option<[u32; 18]>,
+    recovery_statistics: u32, errors: u32, stats_quarantined: bool,
+    telemetry: Telemetry, stats_max_age_ns: u64, stats_suspended: bool,
+    stats_powered: bool, stats_epoch: u64, stats_discard: bool,
+    stats_cutoff: Option<u32>, stats_events: u32, stats_seen_tags: u64,
+    stats_last_util_ticks: Option<u64>, stats_util_delta_ticks: Option<u64>,
+}
+impl Events {
+    fn indices(ring: &Ring) -> Result<(u32, u32)> {
+        Ok((ring.state.read.get(), ring.state.write))
+    }
+    fn words(ring: &Ring, index: u32) -> Result<[u32; 18]> {
+        ring.records.get(index as usize).copied().ok_or(())
+    }
+    @METHODS@
+}
+#[derive(Default)]
+struct Recovery { statistics_seen: u32, errors_seen: u32 }
+impl Recovery { fn failed(&self) -> Option<()> { None } }
+#[derive(Default)]
+struct Flags { sleeping: AtomicBool, sleep_epoch: AtomicU64 }
+type Row = Result<Option<u32>>;
+struct Session { shared: Flags, gate: bool, script: [Row; 2], reads: Cell<usize> }
+impl Session {
+    fn idle_power_off(&self) -> bool { self.gate }
+    fn observed_pstate(&self) -> Row {
+        let index = self.reads.get();
+        self.reads.set(index+1);
+        self.script[index]
+    }
+}
+struct Firmware { events: Events, recovery: Recovery, session: Session, channels: Ring }
+impl Firmware {
+    @NEW_RECOVERY@
+    fn recovery_pending(&self) -> Result<bool> { Ok(self.new_recovery()) }
+    @OBSERVE@
+    fn drain_statistics_only(&mut self) -> Result {
+        self.events.drain_statistics(&device::Device, &self.channels)
+    }
+}
+struct Reader(Shared, Config, Option<StateFrequencies>, bool);
+impl Reader {
+    @READ@
+    @READ_FIRMWARE@
+}
+fn fixture(script: [Row; 2], gate: bool, kinds: &[u32]) -> Reader {
+    let session = Session { shared: Flags::default(), gate, script, reads: Cell::new(0) };
+    let events = Events { stats_powered: true, stats_max_age_ns: 16_000_000, ..Events::default() };
+    let records = kinds.iter().map(|&kind| {
+        let mut words = [0; 18];
+        words[0] = kind;
+        words[6] = 55;
+        words
+    }).collect();
+    let channels = Ring { state: State { read: Cell::new(0), write: kinds.len() as u32 }, records };
+    let firmware = Firmware { events, recovery: Recovery::default(), session, channels };
+    let state = Lock(std::cell::RefCell::new(Some(Box::new(firmware))));
+    let shared = Shared { state, crashed: false.into(), orphaned: false.into(), sleeping: false.into() };
+    let table = StateFrequencies::new([0,338,618,796,924,1056,1182,1312,1380].into_iter());
+    Reader(shared, Config { telemetry_protocol: Protocol::NONE }, table, gate)
+}
+fn check_reader() {
+    let active = Ok(Some(8));
+    let reader = fixture([active; 2], false, &[0x13]);
+    let view = reader.read();
+    assert_eq!((view.pstate_status, view.pstate, view.achieved_frequency_hz), (VALID, 8, 1_380_000_000));
+    assert_eq!((view.util_status, view.device), (VALID, 55));
+    for failed in [Err(()), Ok(Some(0)), Ok(None)] {
+        for rows in [[failed; 2], [active, failed], [failed, active]] {
+            let reader = fixture(rows, false, &[0x13]);
+            let view = reader.read();
+            assert_ne!(view.util_status, VALID, "false idle for {rows:?}");
+            assert_eq!(view.pstate_status, UNAVAILABLE);
+            let mut state = reader.0.state.lock();
+            let fw = state.as_mut().unwrap();
+            assert_eq!(fw.session.reads.get(), 2);
+            assert_eq!(fw.channels.state.read.get(), 1);
+            assert_ne!(fw.events.read_statistics(20_000_000).util_status, VALID);
+            fw.session.script = [active; 2];
+            fw.session.reads.set(0);
+            drop(state);
+            assert_ne!(reader.read().util_status, VALID);
+            let mut state = reader.0.state.lock();
+            let fw = state.as_mut().unwrap();
+            fw.channels.records.push(fw.channels.records[0]);
+            fw.channels.state.write = 2;
+            fw.session.reads.set(0);
+            drop(state);
+            let view = reader.read();
+            assert_eq!((view.util_status, view.device, view.util_samples), (VALID, 55, 1));
+        }
+    }
+    let reader = fixture([active; 2], false, &[0x13]);
+    reader.0.state.lock().as_ref().unwrap().session.shared.sleep_epoch.store(1, Ordering::Release);
+    assert_ne!(reader.read().util_status, VALID);
+    let gated = fixture([Ok(None); 2], true, &[]).read();
+    assert_eq!((gated.util_status, gated.device), (VALID, 0));
+    assert_ne!(fixture([Err(()); 2], true, &[]).read().util_status, VALID);
+    for i in 0..3 {
+        for first in [active, Err(()), Ok(Some(0))] {
+            let mut batch = [0x13; 3];
+            batch[i] = 0x16;
+            let reader = fixture([first, active], false, &batch);
+            let view = reader.read();
+            assert_eq!(view.pstate_status, UNAVAILABLE);
+            assert_ne!(view.util_status, VALID);
+            let state = reader.0.state.lock();
+            let fw = state.as_ref().unwrap();
+            assert_eq!(fw.events.recovery_statistics, 1);
+            assert_eq!(fw.channels.state.read.get(), 3);
+            assert_eq!(fw.session.reads.get(), 1);
+        }
+    }
+    for flag in [0, 1, 2] {
+        let reader = fixture([active; 2], false, &[0x13]);
+        [&reader.0.crashed, &reader.0.sleeping, &reader.0.orphaned][flag].store(true, Ordering::Release);
+        assert_eq!(reader.read().pstate_status, UNAVAILABLE);
+        let state = reader.0.state.lock();
+        assert_eq!(state.as_ref().unwrap().session.reads.get(), 0);
+    }
+    for quarantine in [false, true] {
+        let reader = fixture([active; 2], false, &[0x13]);
+        let mut state = reader.0.state.lock();
+        let fw = state.as_mut().unwrap();
+        if quarantine { fw.events.stats_quarantined = true; } else { fw.channels.records.clear(); }
+        drop(state);
+        assert_eq!(reader.read().pstate_status, UNAVAILABLE);
+    }
+}
+"""
+    reader_test = ("mod event { #[derive(Clone, Copy)] " +
+                   extract_block(event, "pub(super) enum PowerObservation") +
+                   " } use event::PowerObservation;\n" + reader_test)
+    methods = "\n".join(extract_block(event, "fn " + name + "(") for name in (
+        "invalidate_statistics", "statistics_suspended", "observe_statistics_power",
+        "read_statistics", "drain_statistics"))
+    reader_test = (reader_test.replace("@METHODS@", methods)
+                   .replace("@ACTIVITY@", activity)
+                   .replace("@OBSERVE@", extract_block(driver, "pub(crate) fn observe_statistics_power"))
+                   .replace("@NEW_RECOVERY@", extract_block(recovery, "fn new_recovery"))
+                   .replace("@READ@", extract_block(g16_stats_text, "pub(crate) fn read("))
+                   .replace("@READ_FIRMWARE@", read_firmware))
     rust_src = f"""
 #![allow(dead_code)]
 #[path = "{telemetry_path}"]
@@ -153,11 +383,17 @@ mod telemetry;
 
 {qualify_fn}
 
+use telemetry::{{Protocol, Readout, VALID, UNAVAILABLE}};
+{qualify_state}
+{reader_test}
+
 fn main() {{
+    check_activity();
+    check_reader();
     // Structural safety invariants verified on real production source.
     assert!({str(has_register_qualified).lower()}, "probe_g16 must call sysfs_exports::register_qualified");
     assert!({str(has_sleep_guard).lower()}, "g16::stats::Reader::read_firmware must guard sleeping before MMIO/ring reads");
-    assert!({str(has_handoff_guard).lower()}, "g16::boot::Session::gpu_powered must use while_powered PPL handoff guard");
+    assert!({str(has_handoff_guard).lower()}, "g16::boot::Session::observed_pstate must use while_powered PPL handoff guard");
 
     // T8132 (M4 / J773g) 11-row DVFS table: S0=0 (off), S1=338 .. S10=1578 MHz.
     let j773g_mhz: [u32; 11] = [0, 338, 492, 618, 796, 956, 1080, 1212, 1344, 1470, 1578];
@@ -267,11 +503,24 @@ fn main() {{
     t6030_tel.record(&t6030_state, 9_500_000, AGE);
     assert_eq!(qualify(t6030_proto, t6030_tel.read(9_500_000, AGE)).pstate_status, telemetry::UNAVAILABLE);
 
-    // Unmeasured G15 26B123 chips on Protocol::NONE fail closed for pstate and busy_ns.
+    // The ring decoder alone cannot recover pstate without a firmware protocol.
     let none = telemetry::Telemetry::new(telemetry::Protocol::NONE, 10);
     let none_view = qualify(telemetry::Protocol::NONE, none.read(0, AGE));
     assert_eq!(none_view.pstate_status, telemetry::UNSUPPORTED);
     assert_eq!(none_view.busy_status, telemetry::UNSUPPORTED);
+
+    // A guarded state observation can supply a clock independently of ring capabilities.
+    let actual = qualify_state(Protocol::NONE, none_view, false, Some(8), 42);
+    assert_eq!((actual.pstate_status, actual.pstate, actual.pstate_host_ns), (VALID, 8, 42));
+    assert_eq!(actual.busy_status, telemetry::UNSUPPORTED);
+    assert_eq!(t6030_freqs.hz(actual.pstate), Some(1_380_000_000));
+    for missing in [None, Some(0)] {{
+        let view = qualify_state(Protocol::NONE, actual, false, missing, 43);
+        assert_eq!((view.pstate_status, view.pstate, view.pstate_host_ns), (UNAVAILABLE, 0, 0));
+    }}
+    assert_eq!(qualify_state(Protocol::NONE, none_view, true, Some(8), 44), none_view);
+    assert_eq!(qualify_state(proto, gated, false, Some(8), 45), gated);
+    assert_eq!(qualify_state(proto, invalidated, true, Some(8), 46), invalidated);
 
     println!("ok: g16 qualified telemetry tests passed");
 }}

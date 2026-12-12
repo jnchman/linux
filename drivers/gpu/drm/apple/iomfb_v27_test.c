@@ -165,6 +165,13 @@ static void v27_idle_test_exit(void *data)
 	iomfb_v27_idle_cache_release_obj(dcp);
 }
 
+static void v27_test_queue_init(struct apple_dcp *dcp)
+{
+	/* Queue completion checks for a pending backlight update. */
+	spin_lock_init(&dcp->backlight.lock);
+	iomfb_queue_init(dcp);
+}
+
 static struct v27_idle_test *v27_idle_test_init(struct kunit *test, bool fail_submit)
 {
 	struct v27_idle_test *t;
@@ -202,7 +209,7 @@ static struct v27_idle_test *v27_idle_test_init(struct kunit *test, bool fail_su
 	dcp->shmem = kunit_kzalloc(test, 0x10000, GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, dcp->shmem);
 
-	iomfb_queue_init(dcp);
+	v27_test_queue_init(dcp);
 	INIT_WORK(&dcp->vblank_wq, v27_idle_test_noop);
 	INIT_DELAYED_WORK(&dcp->swap_watchdog_wq, v27_idle_test_noop);
 	INIT_DELAYED_WORK(&dcp->backlight.retry_work, v27_idle_test_noop);
@@ -804,7 +811,7 @@ static void v27_idle_dirtyfb_commits_on_replay_capable_fb_test(struct kunit *tes
 	dcp->hw.v27_idle_cache = true;
 	dcp->main_display = true;
 	dcp->panel.width_mm = 300;
-	iomfb_queue_init(dcp);
+	v27_test_queue_init(dcp);
 	INIT_WORK(&dcp->vblank_wq, v27_idle_test_noop);
 	INIT_DELAYED_WORK(&dcp->swap_watchdog_wq, v27_idle_test_noop);
 	INIT_DELAYED_WORK(&dcp->backlight.retry_work, v27_idle_test_noop);
@@ -1089,7 +1096,7 @@ static struct apple_dcp *v27_opaque_x_dcp(struct kunit *test, const char *compat
 	struct apple_dcp *dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
 
 	KUNIT_ASSERT_NOT_NULL(test, dcp);
-	iomfb_queue_init(dcp);
+	v27_test_queue_init(dcp);
 	dcp->panel_identity = kunit_kzalloc(test, sizeof(*dcp->panel_identity),
 					    GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, dcp->panel_identity);
@@ -1306,7 +1313,7 @@ static struct v27_ox_wire *v27_ox_wire_init(struct kunit *test,
 	KUNIT_ASSERT_NOT_NULL(test, dcp->panel_identity);
 	dcp->shmem = kunit_kzalloc(test, 0x10000, GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, dcp->shmem);
-	iomfb_queue_init(dcp);
+	v27_test_queue_init(dcp);
 	INIT_WORK(&dcp->vblank_wq, v27_ox_wire_noop);
 	INIT_DELAYED_WORK(&dcp->swap_watchdog_wq, v27_ox_wire_noop);
 	INIT_DELAYED_WORK(&dcp->backlight.retry_work, v27_ox_wire_noop);
@@ -1760,13 +1767,32 @@ static void v27_external_backlight_apply_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, dcp->brightness.update);
 }
 
+enum v27_link_event {
+	V27_LINK_STABLE,
+	V27_LOSS_ON_PARAM,
+	V27_LOSS_ON_SELECTION,
+	V27_BLINK_ON_SELECTION,
+	V27_REPLACE_ON_HINT,
+};
+
 struct v27_panel_curve_wire {
 	struct apple_dcp dcp;
 	struct work_struct ack_work;
 	u64 pending_ack;
+	bool unplug_on_param;
+	enum v27_link_event event;
+	u32 hint_ids[2];
+	u32 param_status;
+	u32 minimum;
+	unsigned int selections;
+	unsigned int hints;
 	u32 reply_version;
 	u32 reply_curve_type;
+	u32 get_status;
 	u32 set_status;
+	u32 second_status;
+	bool hold_ack;
+	bool bad_args;
 	unsigned int get_calls;
 	unsigned int set_calls;
 	u64 set_masks[4];
@@ -1805,15 +1831,46 @@ static int v27_panel_curve_send(struct apple_dcp *dcp, u8 endpoint, u64 message)
 	out = in + hdr->in_len;
 	w->last_in_len = hdr->in_len;
 	w->last_out_len = hdr->out_len;
-	w->last_block_type = get_unaligned_le32(in + 8);
-	w->last_param_count = get_unaligned_le32(in + 0x50);
+	if (hdr->in_len >= 0x54) {
+		w->last_block_type = get_unaligned_le32(in + 8);
+		w->last_param_count = get_unaligned_le32(in + 0x50);
+		w->bad_args |= w->last_block_type != 0x34 || w->last_param_count != 4 ||
+			       get_unaligned_le32(in + 12) || get_unaligned_le64(in + 16) ||
+			       get_unaligned_le64(in + 24);
+	}
 
-	if (!memcmp(hdr->tag, "021A", 4)) {
+	if (!memcmp(hdr->tag, "005A", 4)) {
+		if (get_unaligned_le32(in) == 15) {
+			if (w->unplug_on_param)
+				dcp->typec_generation++;
+			if (w->event == V27_LOSS_ON_PARAM)
+				dcp_mode_hotplug(&dcp->mode_state, false, NULL);
+			w->minimum = get_unaligned_le32(in + 4);
+			put_unaligned_le32(w->param_status, out);
+		} else {
+			if (w->hints < ARRAY_SIZE(w->hint_ids))
+				w->hint_ids[w->hints] = get_unaligned_le32(in);
+			w->hints++;
+			if (w->event == V27_REPLACE_ON_HINT && get_unaligned_le32(in) == 3)
+				dcp->typec_generation++;
+			put_unaligned_le32(0, out);
+		}
+	} else if (!memcmp(hdr->tag, "364A", 4)) {
+		w->selections++;
+		if (w->event == V27_LOSS_ON_SELECTION || w->event == V27_BLINK_ON_SELECTION)
+			dcp_mode_hotplug(&dcp->mode_state, false, NULL);
+		if (w->event == V27_BLINK_ON_SELECTION)
+			dcp_mode_hotplug(&dcp->mode_state, true, NULL);
+		put_unaligned_le32(0, out);
+	} else if (!memcmp(hdr->tag, "021A", 4)) {
 		w->get_calls++;
 		w->last_data_size = get_unaligned_le64(in + 0x54);
+		w->bad_args |= hdr->in_len != 0x5c || hdr->out_len != 0x1004 ||
+			       get_unaligned_le64(in + 0x20) != 7 || w->last_data_size != 0x290;
 		memset(out, 0, hdr->out_len);
 		put_unaligned_le32(w->reply_version, out);
 		put_unaligned_le32(w->reply_curve_type, out + 8);
+		put_unaligned_le32(w->get_status, out + 0x1000);
 	} else if (!memcmp(hdr->tag, "911A", 4)) {
 		if (w->set_calls < ARRAY_SIZE(w->set_masks))
 			w->set_masks[w->set_calls] = get_unaligned_le64(in + 0x20);
@@ -1821,7 +1878,10 @@ static int v27_panel_curve_send(struct apple_dcp *dcp, u8 endpoint, u64 message)
 		w->last_data_size = get_unaligned_le64(in + 0x1054);
 		w->last_curve_version = get_unaligned_le32(in + 0x54);
 		w->last_curve_type = get_unaligned_le32(in + 0x5c);
-		put_unaligned_le32(w->set_status, out);
+		w->bad_args |= hdr->in_len != 0x106c || hdr->out_len != 4 ||
+			       w->last_data_size != 0x290 || w->last_curve_version != 1 ||
+			       memchr_inv(in + 0x58, 0, 0x290 - 4);
+		put_unaligned_le32(w->set_calls == 2 ? w->second_status : w->set_status, out);
 	} else {
 		return 0;
 	}
@@ -1829,7 +1889,8 @@ static int v27_panel_curve_send(struct apple_dcp *dcp, u8 endpoint, u64 message)
 	WRITE_ONCE(w->pending_ack,
 		   FIELD_PREP(IOMFB_MESSAGE_TYPE, IOMFB_MESSAGE_TYPE_MSG) |
 		   FIELD_PREP(IOMFB_MSG_CONTEXT, ctx) | IOMFB_MSG_ACK);
-	schedule_work(&w->ack_work);
+	if (!w->hold_ack)
+		schedule_work(&w->ack_work);
 	return 0;
 }
 
@@ -1868,11 +1929,127 @@ static struct v27_panel_curve_wire *v27_panel_curve_init(struct kunit *test)
 	dcp->panel.peak_nits = 1600;
 	dcp->shmem = kunit_kzalloc(test, 0x10000, GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, dcp->shmem);
-	iomfb_queue_init(dcp);
+	v27_test_queue_init(dcp);
 	INIT_WORK(&w->ack_work, v27_panel_curve_ack_work);
 	dcp->test_send = v27_panel_curve_send;
 	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, v27_panel_curve_exit, w), 0);
 	return w;
+}
+
+static struct drm_crtc_state *v27_adaptive_init(struct kunit *test, struct apple_dcp *dcp)
+{
+	struct drm_crtc_state *state = kunit_kzalloc(test, sizeof(*state), GFP_KERNEL);
+	struct dcp_display_mode *mode;
+
+	spin_lock_init(&dcp->mode_state.lock);
+	KUNIT_ASSERT_NOT_NULL(test, state);
+	mode = kunit_kzalloc(test, sizeof(*mode), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, mode);
+	mutex_init(&dcp->modes_lock);
+	spin_lock_init(&dcp->metadata.lock);
+	spin_lock_init(&dcp->hdr.lock);
+	dcp->panel.width_mm = 0;
+	dcp->modes_admitted = true;
+	dcp->modes = mode;
+	dcp->nr_modes = 1;
+	mode->mode.clock = 148500;
+	mode->mode.hdisplay = 1920;
+	mode->mode.vdisplay = 1080;
+	mode->mode.htotal = 2200;
+	mode->mode.vtotal = 1125;
+	mode->vrr = true;
+	mode->min_vrr = 48 << 16;
+	mode->max_vrr = 60 << 16;
+	state->mode = mode->mode;
+	state->vrr_enabled = true;
+
+	return state;
+}
+
+static void v27_adaptive_result_test(struct kunit *test)
+{
+	struct v27_panel_curve_wire *w = v27_panel_curve_init(test);
+	struct apple_dcp *dcp = &w->dcp;
+	struct drm_crtc_state *state = v27_adaptive_init(test, dcp);
+
+	/* A refused minimum on a fixed link still needs a real mode set. */
+	w->param_status = 1;
+	KUNIT_EXPECT_EQ(test, iomfb_modeset_v27(dcp, state, dcp->typec_generation), 0);
+	KUNIT_EXPECT_EQ(test, w->minimum, dcp->modes[0].min_vrr);
+	KUNIT_EXPECT_EQ(test, w->selections, 1U);
+	KUNIT_EXPECT_FALSE(test, dcp->vrr_enabled);
+	w->param_status = 0;
+	KUNIT_ASSERT_EQ(test, iomfb_modeset_v27(dcp, state, dcp->typec_generation), 0);
+	KUNIT_EXPECT_TRUE(test, dcp->vrr_enabled);
+	KUNIT_EXPECT_EQ(test, w->selections, 2U);
+	state->vrr_enabled = false;
+	w->param_status = 1;
+	KUNIT_EXPECT_LT(test, iomfb_modeset_v27(dcp, state, dcp->typec_generation), 0);
+	KUNIT_EXPECT_EQ(test, w->minimum, 0U);
+	KUNIT_EXPECT_EQ(test, w->selections, 2U);
+	KUNIT_EXPECT_EQ(test, w->hints, 4U);
+
+	/* A reply from the departed sink cannot select a timing on the next one. */
+	w->param_status = 0;
+	w->unplug_on_param = true;
+	KUNIT_EXPECT_EQ(test, iomfb_modeset_v27(dcp, state, dcp->typec_generation), -ESTALE);
+	KUNIT_EXPECT_EQ(test, w->selections, 2U);
+	KUNIT_EXPECT_EQ(test, w->hints, 4U);
+}
+
+static void v27_modeset_link_test(struct kunit *test)
+{
+	static const struct {
+		enum v27_link_event event;
+		u32 status;
+		unsigned int selections;
+		unsigned int hints;
+	} cases[] = {
+		{ V27_LOSS_ON_PARAM, 1, 0, 0 },
+		{ V27_LOSS_ON_SELECTION, 0, 1, 0 },
+		{ V27_BLINK_ON_SELECTION, 0, 1, 0 },
+		{ V27_REPLACE_ON_HINT, 0, 1, 1 },
+		{ V27_LINK_STABLE, 1, 1, 2 },
+	};
+	struct v27_panel_curve_wire *w = v27_panel_curve_init(test);
+	struct apple_dcp *dcp = &w->dcp;
+	struct drm_crtc_state *state = v27_adaptive_init(test, dcp);
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(cases); i++) {
+		bool connected = true;
+		int ret;
+
+		dcp->typec_generation = 7;
+		dcp->vrr_enabled = false;
+		dcp->vrr_floor.uncertain = false;
+		w->hints = 0;
+		memset(w->hint_ids, 0, sizeof(w->hint_ids));
+		w->selections = 0;
+		w->minimum = 0;
+		w->event = cases[i].event;
+		w->param_status = cases[i].status;
+		dcp_mode_begin(&dcp->mode_state);
+		ret = iomfb_modeset_v27(dcp, state, dcp->typec_generation);
+		dcp_mode_finish(&dcp->mode_state, !ret, &connected);
+		kunit_info(test, "case %u: ret %d gen %llu digital %u hints %u VRR %d valid %d\n",
+			   i, ret, dcp->typec_generation, w->selections, w->hints,
+			   dcp->vrr_enabled, dcp->mode_state.valid);
+		KUNIT_EXPECT_EQ(test, ret, w->event == V27_LINK_STABLE ? 0 : -ESTALE);
+		KUNIT_EXPECT_EQ(test, w->minimum, 48U << 16);
+		KUNIT_EXPECT_EQ(test, w->selections, cases[i].selections);
+		KUNIT_EXPECT_EQ(test, w->hints, cases[i].hints);
+		if (cases[i].hints)
+			KUNIT_EXPECT_EQ(test, w->hint_ids[0], 3U);
+		if (cases[i].hints == 2)
+			KUNIT_EXPECT_EQ(test, w->hint_ids[1], 6U);
+		KUNIT_EXPECT_FALSE(test, dcp->vrr_enabled);
+		KUNIT_EXPECT_EQ(test, dcp->mode_state.valid, w->event == V27_LINK_STABLE);
+		KUNIT_EXPECT_EQ(test, dcp->typec_generation,
+				w->event == V27_REPLACE_ON_HINT ? 8ULL : 7ULL);
+		KUNIT_EXPECT_EQ(test, connected, w->event != V27_LOSS_ON_PARAM &&
+				w->event != V27_LOSS_ON_SELECTION);
+	}
 }
 
 static void v27_panel_curve_clear_active_test(struct kunit *test)
@@ -1895,6 +2072,7 @@ static void v27_panel_curve_clear_active_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, w->last_data_size, 0x290ULL);
 	KUNIT_EXPECT_EQ(test, w->last_curve_version, 1U);
 	KUNIT_EXPECT_EQ(test, w->last_curve_type, 0U);
+	KUNIT_EXPECT_FALSE(test, w->bad_args);
 	KUNIT_EXPECT_TRUE(test, READ_ONCE(dcp->panel_curve_checked));
 
 	/* Cached on subsequent EDR transitions. */
@@ -1956,6 +2134,80 @@ static void v27_panel_curve_clear_error_once_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, w->set_calls, 3U);
 }
 
+static void v27_panel_curve_status_test(struct kunit *test)
+{
+	struct v27_panel_curve_wire *w = v27_panel_curve_init(test);
+	struct apple_dcp *dcp = &w->dcp;
+
+	w->reply_version = 1;
+	w->reply_curve_type = 2;
+	w->get_status = 1;
+	KUNIT_EXPECT_EQ(test, dcp_panel_clear_layer0_curve(dcp), -EREMOTEIO);
+	KUNIT_EXPECT_EQ(test, w->set_calls, 0U);
+	KUNIT_EXPECT_EQ(test, dcp_panel_clear_layer0_curve(dcp), 0);
+	KUNIT_EXPECT_EQ(test, w->get_calls, 1U);
+
+	iomfb_sleep_v27(dcp);
+	w->get_status = 0;
+	w->second_status = 1;
+	KUNIT_EXPECT_EQ(test, dcp_panel_clear_layer0_curve(dcp), -EREMOTEIO);
+	KUNIT_EXPECT_EQ(test, w->set_calls, 2U);
+	KUNIT_EXPECT_EQ(test, w->set_masks[0], 7ULL);
+	KUNIT_EXPECT_EQ(test, w->set_masks[1], 1ULL);
+	KUNIT_EXPECT_EQ(test, dcp_panel_clear_layer0_curve(dcp), 0);
+	KUNIT_EXPECT_EQ(test, w->get_calls, 2U);
+
+	iomfb_sleep_v27(dcp);
+	w->reply_version = 2;
+	KUNIT_EXPECT_EQ(test, dcp_panel_clear_layer0_curve(dcp), 0);
+	KUNIT_EXPECT_EQ(test, w->get_calls, 3U);
+	KUNIT_EXPECT_EQ(test, w->set_calls, 2U);
+}
+
+static void v27_panel_curve_late_ack_test(struct kunit *test)
+{
+	struct v27_panel_curve_wire *w = v27_panel_curve_init(test);
+	struct apple_dcp *dcp = &w->dcp;
+
+	w->reply_version = 1;
+	w->reply_curve_type = 2;
+	w->hold_ack = true;
+	KUNIT_EXPECT_EQ(test, dcp_panel_clear_layer0_curve(dcp), -ETIMEDOUT);
+	KUNIT_ASSERT_NE(test, READ_ONCE(w->pending_ack), 0ULL);
+	v27_panel_curve_ack_work(&w->ack_work);
+	KUNIT_EXPECT_EQ(test, dcp_panel_clear_layer0_curve(dcp), 0);
+	KUNIT_EXPECT_EQ(test, w->get_calls, 1U);
+	KUNIT_EXPECT_EQ(test, w->set_calls, 0U);
+	KUNIT_EXPECT_EQ(test, dcp->ch_cmd.depth, 0);
+}
+
+static void v27_panel_curve_eligibility_test(struct kunit *test)
+{
+	struct v27_panel_curve_wire *w = v27_panel_curve_init(test);
+	struct apple_dcp *dcp = &w->dcp;
+	struct dcp_method_entry *methods;
+
+	methods = kunit_kcalloc(test, dcpep_num_methods, sizeof(*methods), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, methods);
+	w->reply_version = 1;
+	w->reply_curve_type = 2;
+	dcp->panel.width_mm = 0;
+	KUNIT_EXPECT_EQ(test, dcp_panel_clear_layer0_curve(dcp), 0);
+	dcp->panel.width_mm = 345;
+	dcp->panel.edr_ceiling = 0;
+	KUNIT_EXPECT_EQ(test, dcp_panel_clear_layer0_curve(dcp), 0);
+	dcp->panel.edr_ceiling = 8000;
+	dcp->panel.peak_nits = 0;
+	KUNIT_EXPECT_EQ(test, dcp_panel_clear_layer0_curve(dcp), 0);
+	dcp->panel.peak_nits = 1600;
+	methods[dcpep_v27_get_block_a120] = dcp->v27_methods[dcpep_v27_get_block_a120];
+	dcp->v27_methods = methods;
+	KUNIT_EXPECT_EQ(test, dcp_panel_clear_layer0_curve(dcp), 0);
+	KUNIT_EXPECT_FALSE(test, dcp->panel_curve_checked);
+	KUNIT_EXPECT_EQ(test, w->get_calls, 0U);
+	KUNIT_EXPECT_EQ(test, w->set_calls, 0U);
+}
+
 static void v27_external_backlight_update_test(struct kunit *test)
 {
 	struct apple_dcp *dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
@@ -1999,9 +2251,14 @@ static struct kunit_case v27_cases[] = {
 	KUNIT_CASE(v27_vrr_reselect_test),
 	KUNIT_CASE(v27_external_backlight_apply_test),
 	KUNIT_CASE(v27_external_backlight_update_test),
+	KUNIT_CASE(v27_adaptive_result_test),
+	KUNIT_CASE(v27_modeset_link_test),
 	KUNIT_CASE(v27_panel_curve_clear_active_test),
 	KUNIT_CASE(v27_panel_curve_clear_absent_test),
 	KUNIT_CASE(v27_panel_curve_clear_error_once_test),
+	KUNIT_CASE(v27_panel_curve_status_test),
+	KUNIT_CASE(v27_panel_curve_late_ack_test),
+	KUNIT_CASE(v27_panel_curve_eligibility_test),
 	{}
 };
 

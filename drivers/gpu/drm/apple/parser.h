@@ -9,6 +9,7 @@
 
 #include "dcp-display-metadata.h"
 #include "dcp-metadata-epoch.h"
+#include "dcp-refresh.h"
 
 struct apple_dcp;
 int parse_panel_edid_data(const void *blob, size_t len, const u8 **edid, size_t *size);
@@ -31,6 +32,8 @@ struct dcp_parse_ctx {
 	 * as zero placeholders (dcp_fw_vrr_live()).
 	 */
 	bool zero_vrr_range_fallback;
+	/* The active eDP route follows swaps without an adaptive RPC. */
+	bool swap_paced_panel;
 	/* Desktop 26.6 internal panels take a deadline at every timing. */
 	bool internal_present_deadline;
 	/*
@@ -155,6 +158,13 @@ struct dcp_color_entry {
 	u8 pad;
 };
 
+enum dcp_range_source {
+	DCP_RANGE_ABSENT,
+	DCP_RANGE_ZERO,
+	DCP_RANGE_REPORTED,
+	DCP_RANGE_INVALID,
+};
+
 /*
  * Represents a single display mode. These mode objects are populated at
  * runtime based on the TimingElements dictionary sent by the DCP.
@@ -163,6 +173,8 @@ struct dcp_display_mode {
 	struct drm_display_mode mode;
 	u32 color_mode_id;
 	u32 timing_mode_id;
+	u32 rate; /* PreciseSyncRate in 16.16 Hz, before clock rounding */
+	enum dcp_range_source range_source;
 	u32 min_vrr;
 	u32 max_vrr;
 	struct dcp_color_mode sdr_rgb;
@@ -171,7 +183,8 @@ struct dcp_display_mode {
 	struct dcp_color_mode best;
 	/* The timing's PQ BT.2020 element, usable without DSC (score -1 if none) */
 	struct dcp_color_mode pq;
-	bool vrr;
+	bool vrr; /* Firmware accepts an adaptive minimum. */
+	bool swap_paced;
 	/* ProMotion fixed timings still need presentation deadlines. */
 	bool needs_timestamps;
 	/* IsPreferred, outside the external SDR path */
@@ -229,11 +242,23 @@ struct dimension {
 	s64 pixel_repetition;
 };
 
+/* Advertising a range need not imply a programmable timing. */
+static inline bool dcp_mode_refresh_range(const struct dcp_display_mode *mode, u32 *low,
+					  u32 *high)
+{
+	if (mode->vrr || (mode->swap_paced && mode->min_vrr)) {
+		*low = mode->min_vrr;
+		*high = mode->max_vrr;
+		return true;
+	}
+	return dcp_refresh_swap_paced(mode->rate, false, mode->swap_paced, low, high);
+}
+
 /*
  * Upper bound on the TimingElements catalog. DCP reports one element per
  * timing it derived from the sink's EDID and DisplayID, and every catalog
  * logged on J700 so far holds at most 14. The cap leaves ample headroom
- * while keeping the retained array (320 bytes per entry) below 1 MiB.
+ * while keeping the retained array below 1 MiB.
  */
 #define DCP_MAX_TIMING_MODES 1024
 

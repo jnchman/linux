@@ -21,7 +21,7 @@ extern "C" {
  * - ane_t6021 (H14 family: T6020, T6021, T6022, T8112) implements ABI
  *   version %DRM_ANE_ABI_V2: GET_CAPS, BO_INIT, BO_FREE, PROG_LOAD,
  *   PROC_CREATE and EXEC.
- * - ane_t6021 on H16 (T6041) and H17 (T8140) implements ABI version
+ * - ane_t6021 on H15 (T6031), H16 (T6041) and H17 (T8140) implements ABI version
  *   %DRM_ANE_ABI_V3: GET_CAPS, H16_LOAD and H16_EXEC. The node exists only
  *   after the staged opt-in reached its program stage. DRM_IOCTL_VERSION
  *   minor 1 adds surface mappings (%DRM_ANE_H16_MMAP_OFFSET) and
@@ -44,6 +44,8 @@ extern "C" {
 
 #define DRM_ANE_CHIP_H13	13
 #define DRM_ANE_CHIP_H14	14
+#define ANE_FAMILY_H15		15
+#define DRM_ANE_CHIP_H15	ANE_FAMILY_H15
 #define DRM_ANE_CHIP_H16	16
 #define DRM_ANE_CHIP_H17	17
 #define DRM_ANE_CHIP_H18	18
@@ -103,7 +105,8 @@ extern "C" {
  * @size: Out. Bytes of this structure that the driver filled in.
  * @abi_version: Out. %DRM_ANE_ABI_V1, %DRM_ANE_ABI_V2 or %DRM_ANE_ABI_V3.
  * @chip_family: Out. %DRM_ANE_CHIP_H13, %DRM_ANE_CHIP_H14,
- *	%DRM_ANE_CHIP_H16, %DRM_ANE_CHIP_H17 or %DRM_ANE_CHIP_H18.
+ *	%DRM_ANE_CHIP_H15, %DRM_ANE_CHIP_H16, %DRM_ANE_CHIP_H17 or
+ *	%DRM_ANE_CHIP_H18.
  * @section_size: Out. Size of the &drm_ane_section entries that PROG_LOAD
  *	reads, or 0 if the driver has no PROG_LOAD.
  * @bind_size: Out. Size of the &drm_ane_generic_bind entries that PROG_LOAD

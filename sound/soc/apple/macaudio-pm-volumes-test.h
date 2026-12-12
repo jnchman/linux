@@ -494,6 +494,55 @@ static int macaudio_pmt_write_vol(struct kunit *test, struct snd_kcontrol *kctl,
 	return kctl->put(kctl, uval);
 }
 
+/* A mixer write owns the controls while prepare closes speaker admission. */
+static void macaudio_pm_volumes_write_at_refusal(struct kunit *test)
+{
+	struct macaudio_pmt_pm t;
+	struct macaudio_test_sleep z;
+	struct macaudio_pmt_vol *vol;
+	struct task_struct *task;
+	struct snd_ctl_elem_value *val;
+	unsigned int i;
+
+	macaudio_pmt_pm_card(test, &t);
+	macaudio_pmt_take(test, &t);
+	KUNIT_ASSERT_EQ(test, macaudio_pmt_ping(test, &t), 0);
+	val = kunit_kzalloc(test, sizeof(*val), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, val);
+	val->id = t.vols[0]->id;
+	vol = macaudio_pmt_vol(t.vols[0]);
+	vol->record = true;
+	z.ma = t.ma;
+	init_completion(&z.done);
+	task = kthread_create(macaudio_test_sleep_prepare, &z, "spk-vol-pm");
+	KUNIT_ASSERT_FALSE(test, IS_ERR(task));
+
+	down_write(&t.ma->card.snd_card->controls_rwsem);
+	wake_up_process(task);
+	for (i = 0; i < 200 && !READ_ONCE(t.ma->pm_quiesced); i++)
+		usleep_range(500, 1000);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(t.ma->pm_quiesced));
+	KUNIT_EXPECT_FALSE(test, completion_done(&z.done));
+	KUNIT_EXPECT_GE(test, t.vols[0]->put(t.vols[0], val), 0);
+	up_write(&t.ma->card.snd_card->controls_rwsem);
+	wait_for_completion(&z.done);
+	KUNIT_EXPECT_EQ(test, z.ret, NOTIFY_OK);
+
+	/* Refusal returns directly to the notifier. Keep the new mute. */
+	macaudio_pmt_notify(&t, PM_POST_SUSPEND);
+	KUNIT_EXPECT_FALSE(test, t.ma->speaker_volume_unlocked);
+	KUNIT_EXPECT_EQ(test, vol->value, 0L);
+	KUNIT_EXPECT_EQ(test, macaudio_pmt_vol(t.vols[1])->value, 1L);
+	KUNIT_EXPECT_EQ(test, macaudio_pmt_write_vol(test, t.vols[0], 2), -EINVAL);
+	KUNIT_EXPECT_EQ(test, macaudio_pmt_ping(test, &t), 0);
+	KUNIT_EXPECT_TRUE(test, t.ma->speaker_volume_unlocked);
+	KUNIT_EXPECT_EQ(test, macaudio_pmt_vol(t.vols[1])->value, macaudio_pmt_vols[1]);
+	KUNIT_EXPECT_GT(test, vol->nr_hist, 0U);
+	for (i = 0; i < vol->nr_hist; i++)
+		KUNIT_EXPECT_EQ(test, vol->hist[i], 0L);
+	KUNIT_EXPECT_EQ(test, vol->value, 0L);
+}
+
 /*
  * Lower-of rule: if the daemon writes a lower value to a speaker volume while
  * the sleep lock is held, the restore must not raise it above that last write.
@@ -767,6 +816,7 @@ static struct kunit_case macaudio_pm_volumes_cases[] = {
 	KUNIT_CASE(macaudio_pm_volumes_lock_taken_before_pm),
 	KUNIT_CASE(macaudio_pm_volumes_save_fails),
 	KUNIT_CASE(macaudio_pm_volumes_lower_write_while_locked),
+	KUNIT_CASE(macaudio_pm_volumes_write_at_refusal),
 	KUNIT_CASE(macaudio_pm_volumes_restore_ramps_in_steps),
 	KUNIT_CASE(macaudio_pm_volumes_restore_aborted_by_suspend),
 	KUNIT_CASE(macaudio_pm_volumes_restore_read_fails),

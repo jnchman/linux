@@ -11,6 +11,7 @@
  * a single device are subject to SART filtering.
  */
 
+#include <kunit/static_stub.h>
 #include <linux/soc/apple/sart.h>
 #include <linux/atomic.h>
 #include <linux/bits.h>
@@ -94,6 +95,11 @@ struct apple_sart {
 	spinlock_t lock;
 	unsigned long protected_entries;
 	unsigned long used_entries;
+	/* Requested ranges survive register loss and replacement of the sleep snapshot. */
+	struct {
+		phys_addr_t paddr;
+		size_t size;
+	} grants[APPLE_SART_MAX_ENTRIES];
 	/* The registers as they stood before a firmware-driven suspend */
 	struct {
 		u8 flags;
@@ -182,8 +188,8 @@ static void sart3_get_entry(struct apple_sart *sart, int index, u8 *flags,
 	size_t size_ = readl(sart->regs + sart->ops->size_reg + 4 * index);
 
 	*flags = readl(sart->regs + APPLE_SART3_CONFIG(index));
-	*size = size_ << APPLE_SART3_SIZE_SHIFT;
-	*paddr = paddr_ << APPLE_SART3_PADDR_SHIFT;
+	*size = size_ << sart->ops->size_shift;
+	*paddr = paddr_ << sart->ops->paddr_shift;
 }
 
 static void sart3_set_entry(struct apple_sart *sart, int index, u8 flags,
@@ -334,14 +340,36 @@ static int sart_encode_region(struct apple_sart *sart, phys_addr_t paddr,
 	if (paddr & ((1ULL << sart->ops->paddr_shift) - 1))
 		return -EINVAL;
 
+	if ((paddr + size - 1) >> sart->ops->paddr_shift > U32_MAX)
+		return -EINVAL;
+
 	paddr >>= sart->ops->paddr_shift;
 	size >>= sart->ops->size_shift;
 
-	if (paddr > U32_MAX || size > sart->ops->size_max)
+	if (size > sart->ops->size_max)
 		return -EINVAL;
 
 	*paddr_shifted = paddr;
 	*size_shifted = size;
+	return 0;
+}
+
+/*
+ * Disable the grant before zeroing its address. Otherwise the old flags
+ * briefly authorize DMA at address zero. A failed revoke still owns its
+ * slot and the caller must keep the backing memory.
+ */
+static int sart_clear_entry(struct apple_sart *sart, int index, phys_addr_t base, size_t size)
+{
+	u8 flags;
+
+	sart->ops->set_entry(sart, index, 0, base >> sart->ops->paddr_shift,
+			     size >> sart->ops->size_shift);
+	sart->ops->get_entry(sart, index, &flags, &base, &size);
+	if (flags)
+		return -EIO;
+
+	sart->ops->set_entry(sart, index, 0, 0, 0);
 	return 0;
 }
 
@@ -353,6 +381,8 @@ int apple_sart_add_allowed_region(struct apple_sart *sart, phys_addr_t paddr,
 	unsigned long irqflags;
 	int i, ret;
 
+	KUNIT_STATIC_STUB_REDIRECT(apple_sart_add_allowed_region, sart, paddr, size);
+
 	ret = sart_encode_region(sart, paddr, size, &paddr_shifted,
 				 &size_shifted);
 	if (ret) {
@@ -363,18 +393,32 @@ int apple_sart_add_allowed_region(struct apple_sart *sart, phys_addr_t paddr,
 
 	spin_lock_irqsave(&sart->lock, irqflags);
 	for (i = 0; i < APPLE_SART_MAX_ENTRIES; ++i) {
+		phys_addr_t base;
+		size_t length;
+		u8 flags;
+
 		if (test_bit(i, &sart->protected_entries) ||
 		    test_bit(i, &sart->used_entries))
 			continue;
 
+		sart->grants[i].paddr = paddr;
+		sart->grants[i].size = size;
 		sart->ops->set_entry(sart, i, sart->ops->flags_allow,
 				     paddr_shifted, size_shifted);
-		set_bit(i, &sart->used_entries);
-		if (sart->replay_valid) {
-			sart->saved[i].flags = sart->ops->flags_allow;
-			sart->saved[i].paddr = paddr;
-			sart->saved[i].size = size;
+		sart->ops->get_entry(sart, i, &flags, &base, &length);
+		if (flags != sart->ops->flags_allow || base != paddr || length != size) {
+			/* Only a confirmed rollback permits the caller to free the buffer. */
+			ret = sart_clear_entry(sart, i, base, length);
+			if (ret)
+				set_bit(i, &sart->used_entries);
+			spin_unlock_irqrestore(&sart->lock, irqflags);
+			return ret ?: -EAGAIN;
 		}
+		set_bit(i, &sart->used_entries);
+		/* A pending restore and a later replay must both see the new owner. */
+		sart->saved[i].flags = flags;
+		sart->saved[i].paddr = paddr;
+		sart->saved[i].size = size;
 		spin_unlock_irqrestore(&sart->lock, irqflags);
 
 		dev_dbg(sart->dev, "wrote [%pa, 0x%zx] to %d\n", &paddr, size,
@@ -391,52 +435,104 @@ int apple_sart_add_allowed_region(struct apple_sart *sart, phys_addr_t paddr,
 }
 EXPORT_SYMBOL_GPL(apple_sart_add_allowed_region);
 
+static bool sart_ranges_overlap(phys_addr_t base, size_t length, phys_addr_t paddr, size_t size)
+{
+	return length && size && (base <= paddr ? paddr - base < length : base - paddr < size);
+}
+
+static bool sart_grant_matches(struct apple_sart *sart, int i, phys_addr_t base, size_t length)
+{
+	return base == sart->grants[i].paddr && length == sart->grants[i].size;
+}
+
+/*
+ * Each add owns a slot, even for identical or overlapping grants. Check
+ * every live intersection before retiring one. A corrupted entry could
+ * otherwise match another buffer and leave that buffer accessible.
+ */
+static int sart_find_grant(struct apple_sart *sart, phys_addr_t paddr, size_t size)
+{
+	bool unowned_overlap = false;
+	int i, found = -EINVAL;
+
+	for_each_clear_bit(i, &sart->protected_entries, APPLE_SART_MAX_ENTRIES) {
+		phys_addr_t base;
+		size_t length;
+		u8 flags;
+
+		sart->ops->get_entry(sart, i, &flags, &base, &length);
+		if (!flags || !sart_ranges_overlap(base, length, paddr, size))
+			continue;
+		/* Wake can restore an active entry without giving it an owner. */
+		if (!test_bit(i, &sart->used_entries)) {
+			unowned_overlap = true;
+			continue;
+		}
+		if (!sart_grant_matches(sart, i, base, length))
+			return -EIO;
+		if (found < 0 && base == paddr && length == size)
+			found = i;
+	}
+	if (found >= 0 && unowned_overlap)
+		return -EIO;
+	return found;
+}
+
+/*
+ * Either save path can sample a transient alias in another slot. Keep
+ * independent grants, but only replace a stale copy with a live entry
+ * that matches its own requested range.
+ */
+static void sart_forget_grant(struct apple_sart *sart, int index)
+{
+	phys_addr_t paddr = sart->grants[index].paddr;
+	size_t size = sart->grants[index].size;
+	int i;
+
+	clear_bit(index, &sart->used_entries);
+	for (i = 0; i < APPLE_SART_MAX_ENTRIES; i++) {
+		typeof(sart->saved[0]) *entry = &sart->saved[i];
+
+		if (test_bit(i, &sart->protected_entries))
+			continue;
+		if (i != index && !sart_ranges_overlap(entry->paddr, entry->size, paddr, size))
+			continue;
+		if (test_bit(i, &sart->used_entries)) {
+			if (sart_grant_matches(sart, i, entry->paddr, entry->size))
+				continue;
+			sart->ops->get_entry(sart, i, &entry->flags, &entry->paddr, &entry->size);
+			if (entry->flags == sart->ops->flags_allow &&
+			    sart_grant_matches(sart, i, entry->paddr, entry->size))
+				continue;
+		}
+		memset(entry, 0, sizeof(*entry));
+	}
+}
+
 int apple_sart_remove_allowed_region(struct apple_sart *sart, phys_addr_t paddr,
 				     size_t size)
 {
 	unsigned long irqflags;
-	int i;
+	int i, ret;
+
+	KUNIT_STATIC_STUB_REDIRECT(apple_sart_remove_allowed_region, sart, paddr, size);
 
 	if (!size)
 		return -EINVAL;
 
-	dev_dbg(sart->dev,
-		"will remove [paddr: %pa, size: 0x%zx] from allowed regions\n",
-		&paddr, size);
-
 	spin_lock_irqsave(&sart->lock, irqflags);
-	for (i = 0; i < APPLE_SART_MAX_ENTRIES; ++i) {
-		u8 eflags;
-		size_t esize;
-		phys_addr_t epaddr;
-
-		if (test_bit(i, &sart->protected_entries))
-			continue;
-
-		sart->ops->get_entry(sart, i, &eflags, &epaddr, &esize);
-
-		if (!eflags || epaddr != paddr || esize != size)
-			continue;
-
-		sart->ops->set_entry(sart, i, 0, 0, 0);
-
-		clear_bit(i, &sart->used_entries);
-		if (sart->replay_valid) {
-			sart->saved[i].flags = 0;
-			sart->saved[i].paddr = 0;
-			sart->saved[i].size = 0;
-		}
+	i = sart_find_grant(sart, paddr, size);
+	if (i < 0) {
 		spin_unlock_irqrestore(&sart->lock, irqflags);
-
-		dev_dbg(sart->dev, "cleared entry %d\n", i);
-		return 0;
+		dev_warn(sart->dev, "cannot revoke [%pa, 0x%zx]: %d\n", &paddr, size, i);
+		return i;
 	}
+
+	ret = sart_clear_entry(sart, i, paddr, size);
+	if (!ret)
+		sart_forget_grant(sart, i);
 	spin_unlock_irqrestore(&sart->lock, irqflags);
-
-	dev_warn(sart->dev, "entry [paddr: 0x%pa, size: 0x%zx] not found\n",
-		 &paddr, size);
-
-	return -EINVAL;
+	return ret;
 }
 EXPORT_SYMBOL_GPL(apple_sart_remove_allowed_region);
 

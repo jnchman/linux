@@ -41,7 +41,20 @@ static void mutex_unlock(struct mutex *m)
 #define spin_lock_irqsave(p, flags) do { (flags) = 0; mutex_lock(p); } while (0)
 #define spin_unlock_irqrestore(p, flags) do { (void)(flags); mutex_unlock(p); } while (0)
 struct ave_dev;
-struct device { struct ave_dev *drvdata; unsigned int refs, dma_refs; };
+struct device {
+	void *drvdata;
+	unsigned int refs, dma_refs;
+	int resume_error;
+};
+
+struct apr_dev {
+	void *m2m_dev;
+};
+
+static int pm_runtime_force_resume(struct device *dev)
+{
+	return dev->resume_error;
+}
 
 static void *dev_get_drvdata(struct device *dev)
 {
@@ -147,14 +160,22 @@ static inline int scnprintf(char *buf, size_t size, const char *fmt, ...)
 }
 
 /* ave_session_attach(): the firmware is running; Open is answered. */
+static int ensure_error, open_error, get_error;
+static unsigned int gets, restores;
+static void *last_resumed;
+
 int ave_cmd_start(struct ave_ctx *ctx);
 static int ave_fw_ensure_running(struct ave_dev *ave)
 {
+	if (ensure_error)
+		return ensure_error;
 	ave->fw_state = AVE_FW_RUNNING;
 	return 0;
 }
 static int ave_cmd_open(struct ave_ctx *ctx)
 {
+	if (open_error)
+		return open_error;
 	ctx->sess->fw_open = true;
 	return 0;
 }
@@ -174,7 +195,7 @@ static int halt_result, close_result, complete_result, settle_result;
 static unsigned int halts, closes, freed, suspends, resumes, schedules, barriers;
 static unsigned int completes, settles;
 static unsigned int polls, sleep_ms;
-static bool map_fail, ctrl_sticky, stopped_for_sleep;
+static bool map_fail, ctrl_sticky;
 static const u64 *(*test_dart_map_tbl)(phys_addr_t phys);
 static int poll_result;
 typedef unsigned long ktime_t;
@@ -341,12 +362,29 @@ static void v4l2_m2m_suspend(void *dev)
 
 static void v4l2_m2m_resume(void *dev)
 {
+	last_resumed = dev;
 	resumes++;
 }
 
-static void ave_v4l2_suspend(struct ave_dev *ave)
+static void pm_runtime_put_sync_suspend(struct device *dev)
 {
-	stopped_for_sleep = true;
+	assert(dev->refs);
+	dev->refs--;
+}
+
+static int pm_runtime_resume_and_get(struct device *dev)
+{
+	gets++;
+	if (get_error)
+		return get_error;
+	dev->refs++;
+	return 0;
+}
+
+static void pm_runtime_get_noresume(struct device *dev)
+{
+	restores++;
+	dev->refs++;
 }
 
 static void v4l2_m2m_try_schedule(struct v4l2_m2m_ctx *ctx)

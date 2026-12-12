@@ -1001,6 +1001,44 @@ static void ave_ipc_test_concurrent_complete(struct kunit *test)
 	t_canary_intact(test, ave);
 }
 
+static void ave_ipc_test_independent_rings(struct kunit *test)
+{
+	struct t_ipc ti[2];
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(ti); i++) {
+		struct ave_dev *ave;
+		int ret;
+
+		t_ipc_init(test, &ti[i], &ave_layout_26b123, T_IPC_BYTES);
+		ave = ti[i].ave;
+		ave->variant = &ave_t6031;
+		t_rings(ave);
+		mutex_init(&ave->hw_lock);
+		mutex_lock(&ave->hw_lock);
+		ret = t_9003_submit_scalar(ave, 0, AVE_OP_COMPLETE, 10);
+		mutex_unlock(&ave->hw_lock);
+		KUNIT_ASSERT_EQ(test, ret, 0);
+	}
+	KUNIT_EXPECT_PTR_NE(test, ti[0].ave->ipc.cpu, ti[1].ave->ipc.cpu);
+	for (i = ARRAY_SIZE(ti); i > 0; i--) {
+		struct ave_dev *ave = ti[i - 1].ave;
+
+		mutex_lock(&ave->hw_lock);
+		t_9003_reply(ave, AVE_OP_COMPLETE, 11, AVE_OP_COMPLETE, 0);
+		KUNIT_EXPECT_EQ(test, ave_ipc_dispatch(ave), -EPROTO);
+		KUNIT_EXPECT_EQ(test, ave->complete_pending.count, 1);
+		t_9003_reply(ave, AVE_OP_COMPLETE, 10, AVE_OP_COMPLETE, 0);
+		KUNIT_EXPECT_EQ(test, ave_ipc_dispatch(ave), 0);
+		t_9003_reply(ave, AVE_OP_COMPLETE, 10, AVE_OP_COMPLETE, 0);
+		KUNIT_EXPECT_EQ(test, ave_ipc_dispatch(ave), -EPROTO);
+		KUNIT_EXPECT_EQ(test, ave->complete_pending.count, 0);
+		mutex_unlock(&ave->hw_lock);
+		KUNIT_EXPECT_EQ(test, ti[0].ave->want[AVE_OP_COMPLETE], i - 1);
+		t_canary_intact(test, ave);
+	}
+}
+
 /* Log lines: every slot is handed back, wherever the line claims to be. */
 static void ave_ipc_test_drain_log(struct kunit *test)
 {
@@ -1432,6 +1470,7 @@ static struct kunit_case ave_ipc_test_cases[] = {
 	KUNIT_CASE(ave_ipc_test_poll_acks),
 	KUNIT_CASE(ave_ipc_test_poll_msg_bounds),
 	KUNIT_CASE(ave_ipc_test_poll_dispatch),
+	KUNIT_CASE(ave_ipc_test_independent_rings),
 	KUNIT_CASE(ave_ipc_test_concurrent_complete),
 	KUNIT_CASE(ave_ipc_test_drain_log),
 	KUNIT_CASE(ave_ipc_test_smalloc_bounds),

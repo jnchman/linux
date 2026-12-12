@@ -831,6 +831,46 @@ static void parser_notch_vrr(struct kunit *test)
 	kfree(modes);
 }
 
+static void parser_v27_panel_pacing(struct kunit *test)
+{
+	const u32 nominal = 120 << 16, delta = nominal / 500;
+	const u32 rates[] = { nominal, nominal - delta, nominal + delta,
+			      nominal - delta - 1, nominal + delta + 1, 60 << 16 };
+	struct parser_record record = valid_record(7, 10);
+	struct dcp_parse_ctx ctx;
+	unsigned int i, count;
+
+	for (i = 0; i < ARRAY_SIZE(rates) + 2; i++) {
+		struct dcp_display_mode *modes;
+		struct parser_blob *blob;
+		bool paced = i < 3 || i >= ARRAY_SIZE(rates);
+		u32 low, high;
+
+		record.vrr = i >= ARRAY_SIZE(rates);
+		record.vrr_zero = i == ARRAY_SIZE(rates);
+		record.rate = record.vrr ? nominal : rates[i];
+		blob = make_blob(test, &record, 1);
+		KUNIT_ASSERT_NOT_NULL(test, blob);
+		KUNIT_ASSERT_EQ(test, parse(blob->data, blob->size, &ctx), 0);
+		ctx.dcp = &parser_dcp;
+		ctx.swap_paced_panel = true;
+		modes = enumerate_modes(&ctx, &count, 345, 223, 0, true, false);
+		KUNIT_ASSERT_NOT_ERR_OR_NULL(test, modes);
+		KUNIT_ASSERT_EQ(test, count, 1U);
+		KUNIT_EXPECT_EQ(test, modes->rate, record.rate);
+		KUNIT_EXPECT_FALSE(test, modes->vrr);
+		KUNIT_EXPECT_EQ(test, modes->swap_paced, paced);
+		KUNIT_EXPECT_EQ(test, modes->needs_timestamps, paced);
+		KUNIT_EXPECT_EQ(test, dcp_mode_refresh_range(modes, &low, &high), paced);
+		if (paced) {
+			KUNIT_EXPECT_EQ(test, high, record.rate);
+			KUNIT_EXPECT_EQ(test, low, record.vrr && !record.vrr_zero ?
+					48U << 16 : 24U << 16);
+		}
+		kfree(modes);
+	}
+}
+
 static void parser_vrr_empty_range(struct kunit *test)
 {
 	static const enum dcp_firmware_version firmware[] = {
@@ -3315,6 +3355,7 @@ static struct kunit_case parser_cases[] = {
 	KUNIT_CASE(parser_horizontal_rate),
 	KUNIT_CASE(parser_bad_score),
 	KUNIT_CASE(parser_notch_vrr),
+	KUNIT_CASE(parser_v27_panel_pacing),
 	KUNIT_CASE(parser_vrr_empty_range),
 	KUNIT_CASE(parser_replacement),
 	KUNIT_CASE(parser_held_keeps_edid),

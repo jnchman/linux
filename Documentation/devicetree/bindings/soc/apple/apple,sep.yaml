@@ -59,6 +59,9 @@ properties:
     description:
       The SEP firmware carveout, added by the bootloader.
 
+  memory-region-names:
+    const: sepfw
+
   apple,sep-boot-timeout-ms:
     description:
       How long, in milliseconds, the enclave may take to finish booting its
@@ -88,6 +91,9 @@ properties:
       runs without biometrics.
 
   status: true
+
+dependencies:
+  memory-region-names: [memory-region]
 
 required:
   - compatible

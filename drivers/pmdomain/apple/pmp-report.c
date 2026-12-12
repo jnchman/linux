@@ -56,6 +56,10 @@
 #include "pmp-floor-gov.h"
 #include "pmp-handoff.h"
 
+#if IS_ENABLED(CONFIG_APPLE_PMP_REPORT_START_KUNIT_TEST)
+#include <kunit/static_stub.h>
+#endif
+
 #define PMP_REPORT_READY 0x1
 
 /* How often a report that defers requests checks whether the PMP runs. */
@@ -382,11 +386,26 @@ EXPORT_SYMBOL_GPL(apple_pmp_report_ane_perf);
 
 static struct dentry *apple_pmp_report_debugfs;
 
+enum apple_pmp_effort_step {
+	PMP_EFFORT_BEFORE_READ,
+	PMP_EFFORT_AFTER_READ,
+};
+
+static void apple_pmp_effort_step(enum apple_pmp_effort_step step)
+{
+#if IS_ENABLED(CONFIG_APPLE_PMP_REPORT_START_KUNIT_TEST)
+	KUNIT_STATIC_STUB_REDIRECT(apple_pmp_effort_step, step);
+#endif
+}
+
 static u32 apple_pmp_report_fast_die_word(const struct apple_pmp_report *rep)
 {
 	void __iomem *reg = rep->base + rep->offsets->fast_die;
+	u32 word;
 
-	return rep->offsets->fast_die_wide ? lower_32_bits(readq(reg)) : readl(reg);
+	word = rep->offsets->fast_die_wide ? lower_32_bits(readq(reg)) : readl(reg);
+	apple_pmp_effort_step(PMP_EFFORT_AFTER_READ);
+	return word;
 }
 
 /**
@@ -442,6 +461,20 @@ EXPORT_SYMBOL_GPL(apple_pmp_report_fast_die_effort);
 static void apple_pmp_start_show(struct seq_file *s, struct apple_pmp_start *st);
 static bool apple_pmp_start_holding_nonseed(const struct apple_pmp_start *st, u64 *seed);
 
+static bool apple_pmp_effort_sram_ok(void)
+{
+#if IS_ENABLED(CONFIG_APPLE_PMP_REPORT_START_KUNIT_TEST)
+	KUNIT_STATIC_STUB_REDIRECT(apple_pmp_effort_sram_ok);
+#endif
+	return apple_sleep_pmp_sram_ok();
+}
+
+/* A crash can leave READY and the effort word latched in SRAM. */
+static bool apple_pmp_report_effort_valid(const struct apple_pmp_report *rep)
+{
+	return !READ_ONCE(rep->crashed) && apple_pmp_effort_sram_ok();
+}
+
 /* Read only the documented status and fast-die entries, never the aperture. */
 static int apple_pmp_report_status_show(struct seq_file *s, void *unused)
 {
@@ -454,10 +487,15 @@ static int apple_pmp_report_status_show(struct seq_file *s, void *unused)
 	seq_printf(s, "running: %u\n", running);
 	if (rep->start)
 		apple_pmp_start_show(s, rep->start);
-	if (!running || !offs->fast_die)
+	apple_pmp_effort_step(PMP_EFFORT_BEFORE_READ);
+	/* The start mutex may have blocked us since the status read. */
+	if (!running || !offs->fast_die || !apple_pmp_report_effort_valid(rep))
 		return 0;
 
 	effort = apple_pmp_report_fast_die_word(rep);
+	if (!apple_pmp_report_effort_valid(rep))
+		return 0;
+
 	for (lane = 0; lane < offs->fast_die_lanes; lane++)
 		seq_printf(s, "lane%u: %u\n", lane,
 			   (effort >> (lane * BITS_PER_BYTE)) & 0xff);
@@ -1969,7 +2007,10 @@ struct pmp_floor {
 	bool sleep_raised;
 	const char *why;	/* refusal or fault reason */
 	unsigned int start_polls;
-	u64 initial, word, writes;
+	/* word and writes track the primary store, even on a partial request. */
+	u64 initial, word, writes, skipped_writes;
+	unsigned int partial_clients;	/* aliases written before interruption */
+	bool resp_valid;
 	/* The transition awaiting its response, and its target. */
 	bool confirm_raise, confirm_drop, held_valid;
 	u64 target;
@@ -2035,6 +2076,7 @@ static bool pmp_floor_fw_demand(struct pmp_floor *f)
 static void pmp_floor_queue(struct pmp_floor *f)
 {
 	unsigned long delay = msecs_to_jiffies(PMP_FLOOR_SAMPLE_MS);
+	unsigned long flags;
 	unsigned int cpu;
 
 	if (f->stopped || f->suspended || f->faulted || !f->enabled)
@@ -2054,6 +2096,18 @@ static void pmp_floor_queue(struct pmp_floor *f)
 			queue_delayed_work_on(cpu, system_freezable_power_efficient_wq,
 					      &per_cpu_ptr(f->idle, cpu)->work, delay);
 		cpus_read_unlock();
+
+		/*
+		 * A long idle interval can dilute the first busy sample. An
+		 * edge just before rearm can also find no work to cancel.
+		 * After arming, either we see busy or the edge sees the timer.
+		 */
+		spin_lock_irqsave(&pmp_floor_gpu.lock, flags);
+		if (pmp_floor_gpu.wake == f && pmp_floor_gpu.busy) {
+			pmp_floor_cancel_idle(f);
+			queue_delayed_work(system_freezable_power_efficient_wq, &f->work, delay);
+		}
+		spin_unlock_irqrestore(&pmp_floor_gpu.lock, flags);
 	} else {
 		pmp_floor_cancel_idle(f);
 		queue_delayed_work(system_freezable_power_efficient_wq, &f->work, delay);
@@ -2072,10 +2126,11 @@ void apple_pmp_floor_gpu_activity(bool busy)
 {
 	struct pmp_floor *f;
 	unsigned long flags;
-	u64 now = ktime_get_ns();
+	u64 now;
 
 	spin_lock_irqsave(&pmp_floor_gpu.lock, flags);
 	if (busy != pmp_floor_gpu.busy) {
+		now = ktime_get_ns();
 		if (busy)
 			pmp_floor_gpu.since = now;
 		else
@@ -2147,16 +2202,17 @@ void apple_pmp_floor_gpu_account(u64 start, u64 end, u64 hz, u64 busy_ns, unsign
 }
 EXPORT_SYMBOL_GPL(apple_pmp_floor_gpu_account);
 
-static u64 pmp_floor_gpu_busy_ns(struct pmp_floor *f, u64 now, u64 *edges,
+static u64 pmp_floor_gpu_busy_ns(struct pmp_floor *f, u64 *now, u64 *edges,
 				 unsigned int *fw_pct, u64 *fw_busy)
 {
 	unsigned long flags;
 	u64 ns;
 
 	spin_lock_irqsave(&pmp_floor_gpu.lock, flags);
+	*now = ktime_get_ns();
 	ns = pmp_floor_gpu.busy_ns;
-	if (pmp_floor_gpu.busy && now > pmp_floor_gpu.since)
-		ns += now - pmp_floor_gpu.since;
+	if (pmp_floor_gpu.busy && *now > pmp_floor_gpu.since)
+		ns += *now - pmp_floor_gpu.since;
 	if (edges)
 		*edges = pmp_floor_gpu.edges;
 	if (fw_pct)
@@ -2168,81 +2224,24 @@ static u64 pmp_floor_gpu_busy_ns(struct pmp_floor *f, u64 now, u64 *edges,
 	return ns;
 }
 
+static bool pmp_floor_available(struct pmp_floor *f)
+{
+	return !READ_ONCE(f->rep->crashed) && apple_sleep_pmp_sram_ok();
+}
+
 /* DVFS-STATE reads have no side effect; only request reads do. */
-static void pmp_floor_read_state(struct pmp_floor *f)
+static bool pmp_floor_read_state(struct pmp_floor *f)
 {
 	unsigned int i;
 
-	if (!apple_sleep_pmp_sram_ok())
-		return;
-	for (i = 0; i < ARRAY_SIZE(f->resp); i++)
+	f->resp_valid = false;
+	for (i = 0; i < ARRAY_SIZE(f->resp); i++) {
+		if (!pmp_floor_available(f))
+			return false;
 		f->resp[i] = readq(f->state + PMP_FLOOR_READ(i));
-}
-
-/* The only request store. Never followed by a read of the request word. */
-static void pmp_floor_write(struct pmp_floor *f, u64 word)
-{
-	unsigned int i;
-
-	lockdep_assert_held(&f->lock);
-	if (!apple_sleep_pmp_sram_ok())
-		return;
-	writeq(word, f->update);
-	for (i = 0; i < f->others; i++)
-		writeq(word, f->other[i]);
-	f->word = word;
-	f->writes++;
-}
-
-static void pmp_floor_expect(struct pmp_floor *f, bool raise, u64 now)
-{
-	if (!f->confirm)
-		return;
-	f->confirm_raise = raise;
-	f->confirm_drop = !raise;
-	f->confirm_since = now;
-}
-
-static void pmp_floor_raise(struct pmp_floor *f, u64 now)
-{
-	pmp_floor_read_state(f);
-	f->target = f->on;
-	f->held_valid = false;
-	if (f->confirm_drop)
-		f->superseded++;
-	pmp_floor_write(f, f->on);
-	pmp_floor_expect(f, true, now);
-	f->raises++;
-	f->raised_at = now;
-	f->raise_reason = f->reason;
-	if (__ratelimit(&f->rs))
-		dev_dbg(f->dev, "memory floor raise (%s%s cpu=%u%% sum=%u%% gpu=%u%%) word %#llx DVFS-STATE before %#llx\n",
-			f->reason & 1 ? "cpu" : "", f->reason & 2 ? "gpu" : "",
-			f->cpu_pct, f->cpu_sum, f->gpu_pct, f->word, f->resp[0]);
-}
-
-/* Publish the explicit valid floor 0 if anything above it was written. */
-static void pmp_floor_release(struct pmp_floor *f, u64 now, const char *why)
-{
-	bool was = f->gov.raised;
-
-	lockdep_assert_held(&f->lock);
-	if (was) {
-		f->held_ns += now - f->raised_at;
-		f->drops++;
 	}
-	pmp_floor_gov_reset(&f->gov, now);
-	if (f->word == PMP_FLOOR_VALID || (!f->writes && pmp_floor_initial_ok(f->word)))
-		return;
-	if (f->confirm_raise)
-		f->superseded++;
-	pmp_floor_write(f, PMP_FLOOR_VALID);
-	pmp_floor_expect(f, false, now);
-	if (was && __ratelimit(&f->rs))
-		dev_dbg(f->dev, "memory floor release (%s) after %llu ms held, valid floor 0 published\n",
-			why, div_u64(now - f->raised_at, NSEC_PER_MSEC));
-	else if (!was)
-		dev_dbg(f->dev, "memory floor release (%s), valid floor 0 published\n", why);
+	f->resp_valid = pmp_floor_available(f);
+	return f->resp_valid;
 }
 
 /* Serialize report admission and wakeups with sleep, disable and fault. */
@@ -2260,14 +2259,115 @@ static void pmp_floor_fw_enable(struct pmp_floor *f, bool active)
 	spin_unlock_irqrestore(&pmp_floor_gpu.lock, flags);
 }
 
+/* The only request store. Never followed by a read of the request word. */
+static bool pmp_floor_write(struct pmp_floor *f, u64 word)
+{
+	unsigned int i;
+
+	lockdep_assert_held(&f->lock);
+	if (!pmp_floor_available(f)) {
+		f->resp_valid = false;
+		f->skipped_writes++;
+		return false;
+	}
+	writeq(word, f->update);
+	f->word = word;
+	f->writes++;
+	for (i = 0; i < f->others; i++) {
+		if (!pmp_floor_available(f))
+			goto partial;
+		writeq(word, f->other[i]);
+	}
+	f->partial_clients = 0;
+	return true;
+
+partial:
+	/* Clients may disagree. Stop without a rollback or readback. */
+	f->partial_clients = i + 1;
+	f->resp_valid = false;
+	f->held_valid = false;
+	f->confirm_raise = false;
+	f->confirm_drop = false;
+	f->faulted = true;
+	pmp_floor_fw_enable(f, false);
+	f->why = "interrupted memory floor request";
+	dev_warn(f->dev, "%s after %u client writes, governor stopped\n",
+		 f->why, f->partial_clients);
+	return false;
+}
+
+static void pmp_floor_expect(struct pmp_floor *f, bool raise, u64 now)
+{
+	if (!f->confirm)
+		return;
+	f->confirm_raise = raise;
+	f->confirm_drop = !raise;
+	f->confirm_since = now;
+}
+
+static bool pmp_floor_raise(struct pmp_floor *f, u64 now)
+{
+	if (!pmp_floor_read_state(f)) {
+		f->skipped_writes++;
+		return false;
+	}
+	if (!pmp_floor_write(f, f->on))
+		return false;
+	f->target = f->on;
+	f->held_valid = false;
+	if (f->confirm_drop)
+		f->superseded++;
+	pmp_floor_expect(f, true, now);
+	f->raises++;
+	f->raised_at = now;
+	f->raise_reason = f->reason;
+	if (__ratelimit(&f->rs))
+		dev_dbg(f->dev, "memory floor raise (%s%s cpu=%u%% sum=%u%% gpu=%u%%) word %#llx DVFS-STATE before %#llx\n",
+			f->reason & 1 ? "cpu" : "", f->reason & 2 ? "gpu" : "",
+			f->cpu_pct, f->cpu_sum, f->gpu_pct, f->word, f->resp[0]);
+	return true;
+}
+
+/* Publish the explicit valid floor 0 if anything above it was written. */
+static void pmp_floor_release(struct pmp_floor *f, u64 now, const char *why)
+{
+	bool was = f->gov.raised && !f->partial_clients;
+
+	lockdep_assert_held(&f->lock);
+	if (!f->partial_clients &&
+	    (f->word == PMP_FLOOR_VALID || (!f->writes && pmp_floor_initial_ok(f->word)))) {
+		pmp_floor_gov_reset(&f->gov, now);
+		return;
+	}
+	if (!pmp_floor_write(f, PMP_FLOOR_VALID)) {
+		/* Only the interval before the partial release is known. */
+		if (was && f->partial_clients)
+			f->held_ns += now - f->raised_at;
+		return;
+	}
+	if (was) {
+		f->held_ns += now - f->raised_at;
+		f->drops++;
+	}
+	pmp_floor_gov_reset(&f->gov, now);
+	if (f->confirm_raise)
+		f->superseded++;
+	pmp_floor_expect(f, false, now);
+	if (was && __ratelimit(&f->rs))
+		dev_dbg(f->dev, "memory floor release (%s) after %llu ms held, valid floor 0 published\n",
+			why, div_u64(now - f->raised_at, NSEC_PER_MSEC));
+	else if (!was)
+		dev_dbg(f->dev, "memory floor release (%s), valid floor 0 published\n", why);
+}
+
 static void pmp_floor_fault(struct pmp_floor *f, u64 now, const char *why)
 {
 	f->faulted = true;
 	pmp_floor_fw_enable(f, false);
 	f->why = why;
 	pmp_floor_release(f, now, why);
-	dev_warn(f->dev, "memory floor fault: %s; governor stopped, valid floor 0 published (DVFS-STATE %#llx/%#llx/%#llx/%#llx)\n",
-		 why, f->resp[0], f->resp[1], f->resp[2], f->resp[3]);
+	dev_warn(f->dev, "memory floor fault: %s; governor stopped, last write %#llx\n",
+		 why, f->word);
 }
 
 /* Judge the last transition from the responses only. */
@@ -2278,7 +2378,8 @@ static void pmp_floor_check(struct pmp_floor *f, u64 now)
 
 	if (!f->confirm_raise && !f->confirm_drop)
 		return;
-	pmp_floor_read_state(f);
+	if (!pmp_floor_read_state(f))
+		return;
 	r = f->resp[0];
 	if (f->confirm_raise) {
 		if (pmp_floor_raise_confirmed(r, f->target)) {
@@ -2376,13 +2477,14 @@ static void pmp_floor_sample_cpus(struct pmp_floor *f, u64 period,
 
 static void pmp_floor_sample(struct pmp_floor *f)
 {
-	u64 now = ktime_get_ns(), gpu, period = (u64)PMP_FLOOR_SAMPLE_MS * NSEC_PER_MSEC;
+	u64 now, gpu, period = (u64)PMP_FLOOR_SAMPLE_MS * NSEC_PER_MSEC;
+	struct pmp_floor_gov next;
 	unsigned int cpct = 0, csum = 0, fw_pct;
 	enum pmp_floor_action act;
 
 	f->samples++;
 	pmp_floor_sample_cpus(f, period, &cpct, &csum);
-	gpu = pmp_floor_gpu_busy_ns(f, now, NULL, &fw_pct, NULL);
+	gpu = pmp_floor_gpu_busy_ns(f, &now, NULL, &fw_pct, NULL);
 	f->cpu_pct = cpct;
 	f->cpu_sum = csum;
 	f->gpu_pct = f->primed ? pmp_floor_busy_pct(gpu - f->gpu_prev, now - f->last_ns) : 0;
@@ -2396,21 +2498,20 @@ static void pmp_floor_sample(struct pmp_floor *f)
 	pmp_floor_check(f, now);
 	if (f->faulted)
 		return;
-	act = pmp_floor_gov_step(&f->gov, &f->cfg, now, f->reason);
-	if (act == PMP_FLOOR_RAISE) {
-		pmp_floor_raise(f, now);
-	} else if (act == PMP_FLOOR_DROP) {
-		/* The governor already left the raised state; account it here. */
-		f->gov.raised = true;
+	/* Commit a transition only after its store. Release resets the governor. */
+	next = f->gov;
+	act = pmp_floor_gov_step(&next, &f->cfg, now, f->reason);
+	if (act == PMP_FLOOR_DROP)
 		pmp_floor_release(f, now, "idle");
-	}
+	else if (act == PMP_FLOOR_KEEP || pmp_floor_raise(f, now))
+		f->gov = next;
 }
 
 static void pmp_floor_run(struct pmp_floor *f)
 {
 	mutex_lock(&f->lock);
 	if (!f->stopped && !f->suspended && !f->faulted && f->enabled &&
-	    apple_sleep_pmp_sram_ok()) {
+	    pmp_floor_available(f)) {
 		/* Timed and deferrable workers can expire together. Count the period once. */
 		if (!f->primed || time_after_eq(jiffies, f->next_sample)) {
 			f->next_sample = jiffies + msecs_to_jiffies(PMP_FLOOR_SAMPLE_MS);
@@ -2458,14 +2559,19 @@ static int pmp_floor_admit(struct pmp_floor *f)
 		f->why = "report resource too small";
 		return -EINVAL;
 	}
+	if (!pmp_floor_available(f))
+		return -EAGAIN;
 	status = readq(rep->base + rep->offsets->status);
+	if (!pmp_floor_available(f))
+		return -EAGAIN;
 	if (status != PMP_REPORT_READY) {
 		f->why = "PMP status not READY";
 		return -EIO;
 	}
 	f->update = rep->base + pmp_floor_req_update(&f->layout);
 	f->state = rep->base + pmp_floor_state_read(&f->layout, 0);
-	pmp_floor_read_state(f);
+	if (!pmp_floor_read_state(f))
+		return -EAGAIN;
 	if (f->all) {
 		unsigned int i;
 
@@ -2482,7 +2588,11 @@ static int pmp_floor_admit(struct pmp_floor *f)
 		return 0;
 	}
 	/* The one read of the request entry, before any write. */
+	if (!pmp_floor_available(f))
+		return -EAGAIN;
 	f->initial = readq(rep->base + pmp_floor_req_read(&f->layout));
+	if (!pmp_floor_available(f))
+		return -EAGAIN;
 	f->word = f->initial;
 	if (!pmp_floor_initial_ok(f->initial)) {
 		f->why = "PACC0 request held by another producer";
@@ -2500,7 +2610,7 @@ static void pmp_floor_start_work(struct work_struct *work)
 	mutex_lock(&f->lock);
 	if (f->stopped || f->suspended)
 		goto out;
-	status = apple_sleep_pmp_sram_ok() ?
+	status = pmp_floor_available(f) ?
 		 readq(f->rep->base + f->rep->offsets->status) : 0;
 	ret = status == PMP_REPORT_READY ? pmp_floor_admit(f) : -EAGAIN;
 	if (ret == -EAGAIN) {
@@ -2667,19 +2777,22 @@ static DEVICE_ATTR_RW(enable);
 static ssize_t status_show(struct device *dev, struct device_attribute *a, char *buf)
 {
 	struct pmp_floor *f = pmp_floor_of(dev);
-	u64 now = ktime_get_ns(), edges, fw_busy, gpu;
-	u64 held;
+	u64 now, edges, fw_busy, gpu;
+	u64 held, current_ns;
 	int n;
 
-	gpu = pmp_floor_gpu_busy_ns(f, now, &edges, NULL, &fw_busy);
-	gpu += fw_busy;
 	mutex_lock(&f->lock);
-	if (f->admitted && !f->stopped)
+	gpu = pmp_floor_gpu_busy_ns(f, &now, &edges, NULL, &fw_busy);
+	gpu += fw_busy;
+	f->resp_valid = false;
+	if (f->admitted && !f->stopped && !f->suspended && !f->partial_clients)
 		pmp_floor_read_state(f);
-	held = f->held_ns + (f->gov.raised ? now - f->raised_at : 0);
+	current_ns = f->gov.raised && !f->partial_clients ? now - f->raised_at : 0;
+	held = f->held_ns + current_ns;
 	n = sysfs_emit(buf,
 		"admitted=%u enabled=%u faulted=%u stopped=%u suspended=%u why=%s\n"
 		"raised=%u on=%#llx word=%#llx initial=%#llx writes=%llu all=%u clients=%u confirm=%u\n"
+		"dvfs_state_valid=%u skipped_writes=%llu partial_clients=%u\n"
 		"dvfs_state=%#llx/%#llx/%#llx/%#llx\n"
 		"raises=%llu drops=%llu rate_limited=%llu superseded=%llu\n"
 		"raise_confirmed=%llu raise_unconfirmed=%llu drop_confirmed=%llu drop_unconfirmed=%llu last_confirm_us=%llu\n"
@@ -2688,12 +2801,13 @@ static ssize_t status_show(struct device *dev, struct device_attribute *a, char 
 		f->admitted, f->enabled, f->faulted, f->stopped, f->suspended, f->why ?: "-",
 		f->gov.raised, f->on, f->word, f->initial, f->writes,
 		f->all, f->all ? f->layout.clients : 1, f->confirm,
+		f->resp_valid, f->skipped_writes, f->partial_clients,
 		f->resp[0], f->resp[1], f->resp[2], f->resp[3],
 		f->raises, f->drops, f->gov.rate_limited, f->superseded,
 		f->raise_ok, f->raise_unconfirmed, f->drop_ok, f->drop_unconfirmed,
 		f->last_confirm_us,
 		div_u64(held, NSEC_PER_MSEC),
-		f->gov.raised ? div_u64(now - f->raised_at, NSEC_PER_MSEC) : 0, f->raise_reason,
+		div_u64(current_ns, NSEC_PER_MSEC), f->raise_reason,
 		f->samples, f->cpu_pct, f->cpu_sum, f->gpu_pct, f->reason,
 		div_u64(gpu, NSEC_PER_MSEC), edges);
 	mutex_unlock(&f->lock);
@@ -2881,11 +2995,12 @@ static int apple_pmp_report_prepare(struct device *dev)
 	if (f->admitted && f->enabled && !f->stopped && !f->faulted && !f->gov.raised) {
 		u64 now = ktime_get_ns();
 
-		f->gov.raised = true;
-		f->sleep_raised = true;
-		pmp_floor_raise(f, now);
-		dev_info(f->dev, "memory floor published for the sleep entry, word %#llx\n",
-			 f->word);
+		if (pmp_floor_raise(f, now)) {
+			f->gov.raised = true;
+			f->sleep_raised = true;
+			dev_info(f->dev, "memory floor published for sleep entry, word %#llx\n",
+				 f->word);
+		}
 	}
 	mutex_unlock(&f->lock);
 	return 0;

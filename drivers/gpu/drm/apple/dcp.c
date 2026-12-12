@@ -1680,13 +1680,13 @@ static void dcp_panel_read_adt(struct apple_dcp *dcp)
 	 * The ADT's LmaxProduct gives it (1600 nits on the M5 Pro).  Only a peak
 	 * above the SDR range gives headroom.
 	 */
-	if (dcp->panel.edr_ceiling && dcp->fw_compat == DCP_FIRMWARE_V_27_0) {
-		u32 peak = panel.lmax_product >> 16;
+	if (dcp->fw_compat == DCP_FIRMWARE_V_27_0) {
+		u32 peak = dcp_edr_panel_peak(dcp->brightness.minimum, dcp->brightness.maximum,
+					      dcp->panel.edr_ceiling, panel.lmax_product);
 
-		if (peak > dcp->brightness.maximum && peak <= 10000) {
-			dev_info(dcp->dev, "panel peak luminance %u nits (ADT)\n", peak);
-			WRITE_ONCE(dcp->panel.peak_nits, peak);
-		}
+		WRITE_ONCE(dcp->panel.peak_nits, peak);
+		if (!peak)
+			dcp->panel.edr_ceiling = 0;
 	}
 	dev_info(dcp->dev, "panel ADT: %s, panel node %s, dimensions %ux%u mm\n",
 		 ret ? "unavailable" : "parsed", panel.found ? "present" : "absent",
@@ -1829,9 +1829,11 @@ static u32 dcp_panel_paced_min(struct apple_dcp *dcp, const struct dcp_display_m
 {
 	u32 low, high, min = 0;
 
-	for (unsigned int i = 0; i < count && dcp->fw_compat == DCP_FIRMWARE_V_27_0; i++)
-		if (dcp_refresh_swap_paced((u32)drm_mode_vrefresh(&modes[i].mode) << 16,
-					   modes[i].vrr, dcp_has_panel(dcp), &low, &high))
+	if (dcp->fw_compat != DCP_FIRMWARE_V_27_0 || !dcp_has_panel(dcp))
+		return 0;
+	for (unsigned int i = 0; i < count; i++)
+		if (modes[i].swap_paced && dcp_mode_refresh_range(&modes[i], &low, &high) &&
+		    (!min || (low >> 16) < min))
 			min = low >> 16;
 	return min;
 }
@@ -1844,6 +1846,7 @@ const struct drm_edid *dcp_panel_edid_snapshot(struct apple_dcp *dcp,
 	struct dcp_display_metadata metadata;
 	const struct drm_edid *edid;
 	u8 *raw;
+	u32 peak = READ_ONCE(dcp->panel.peak_nits);
 	size_t size;
 	unsigned long flags;
 
@@ -1859,12 +1862,18 @@ const struct drm_edid *dcp_panel_edid_snapshot(struct apple_dcp *dcp,
 	*generation = id->generation;
 	spin_unlock_irqrestore(&dcp->metadata.lock, flags);
 	/* PQ content is shown as EDR up to the peak (see dcp_edr_prepare()). */
-	if (READ_ONCE(dcp->panel.peak_nits)) {
+	if (dcp->fw_compat == DCP_FIRMWARE_V_27_0)
+		metadata.pq = false;
+	if (peak) {
 		metadata.pq = true;
 		metadata.static_metadata_type1 = true;
 		metadata.bt2020_rgb = true;
-		metadata.max_luminance = dcp->panel.peak_nits << 16;
-		metadata.max_fall = metadata.max_luminance;
+		metadata.max_luminance = peak << 16;
+		/* A v27 peak alone says nothing about sustained full-frame output. */
+		if (dcp->fw_compat != DCP_FIRMWARE_V_27_0)
+			metadata.max_fall = metadata.max_luminance;
+		else if (metadata.max_fall > metadata.max_luminance)
+			metadata.max_fall = 0;
 		metadata.min_luminance = 0;
 	}
 	/* Its range reaches the lowest rate the panel paces. */
@@ -6907,7 +6916,7 @@ static void _dcp_poweroff(struct apple_dcp *dcp, bool pipe_unplugged)
 		if (!pipe_unplugged || !iomfb_end_unplugged_session_h17p(dcp))
 			iomfb_poweroff_v27(dcp);
 		if (dcp->edr_hm)
-			dcp->edr_restart = true;
+			WRITE_ONCE(dcp->edr_restart, true);
 		WRITE_ONCE(dcp->edr_ramping, false);
 		cancel_delayed_work(&dcp->iomfb.edr_tick);
 		break;
@@ -7453,11 +7462,17 @@ void dcp_typec_fw_hotplug(struct apple_dcp *dcp, bool connected)
  * (dcp_crtc_atomic_modeset()). Both the mux's and the firmware's unplugs are
  * counted from here.
  */
+void dcp_typec_claim_locked(struct apple_dcp *dcp, u32 fw_unplugs)
+{
+	lockdep_assert_held(&dcp->hpd_mutex);
+	dcp->crtc_unplugs = dcp->typec_unplugs;
+	WRITE_ONCE(dcp->crtc_fw_unplugs, fw_unplugs);
+}
+
 void dcp_typec_claim(struct apple_dcp *dcp)
 {
-	scoped_guard(mutex, &dcp->hpd_mutex)
-		dcp->crtc_unplugs = dcp->typec_unplugs;
-	WRITE_ONCE(dcp->crtc_fw_unplugs, DCP_TYPEC_FW_UNPLUGS(READ_ONCE(dcp->typec_fw_state)));
+	guard(mutex)(&dcp->hpd_mutex);
+	dcp_typec_claim_locked(dcp, dcp_typec_fw_unplugs(dcp));
 }
 
 /* The unplugs the firmware reported so far. */
@@ -9452,6 +9467,14 @@ static int dcp_comp_bind_pipe(struct device *dev, struct device *main, void *dat
 
 	dcp_read_notch(dcp);
 
+	/* Bind can run again with a disabled, missing or changed panel node. */
+	if (dcp->fw_compat == DCP_FIRMWARE_V_27_0) {
+		dcp->brightness.minimum = 0;
+		dcp->brightness.maximum = 0;
+		dcp->panel.has_mini_led = false;
+		dcp->panel.edr_ceiling = 0;
+		WRITE_ONCE(dcp->panel.peak_nits, 0);
+	}
 	/* initialize brightness scale to a sensible default to avoid divide by 0*/
 	dcp->brightness.scale = 65536;
 	panel_np = of_get_compatible_child(dev->of_node, "apple,panel-mini-led");

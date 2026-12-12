@@ -452,9 +452,10 @@ static bool sart_grant_matches(struct apple_sart *sart, int i, phys_addr_t base,
  */
 static int sart_find_grant(struct apple_sart *sart, phys_addr_t paddr, size_t size)
 {
+	bool unowned_overlap = false;
 	int i, found = -EINVAL;
 
-	for_each_set_bit(i, &sart->used_entries, APPLE_SART_MAX_ENTRIES) {
+	for_each_clear_bit(i, &sart->protected_entries, APPLE_SART_MAX_ENTRIES) {
 		phys_addr_t base;
 		size_t length;
 		u8 flags;
@@ -462,11 +463,18 @@ static int sart_find_grant(struct apple_sart *sart, phys_addr_t paddr, size_t si
 		sart->ops->get_entry(sart, i, &flags, &base, &length);
 		if (!flags || !sart_ranges_overlap(base, length, paddr, size))
 			continue;
+		/* Wake can restore an active entry without giving it an owner. */
+		if (!test_bit(i, &sart->used_entries)) {
+			unowned_overlap = true;
+			continue;
+		}
 		if (!sart_grant_matches(sart, i, base, length))
 			return -EIO;
 		if (found < 0 && base == paddr && length == size)
 			found = i;
 	}
+	if (found >= 0 && unowned_overlap)
+		return -EIO;
 	return found;
 }
 

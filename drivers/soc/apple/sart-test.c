@@ -1088,6 +1088,92 @@ static void sart_test_resume_saved_aliases(struct kunit *test)
 	}
 }
 
+static void sart_test_wake(struct kunit *test, struct sart_test *t, bool firmware)
+{
+	struct apple_sart *sart = &t->sart;
+
+	if (firmware) {
+		KUNIT_ASSERT_EQ(test, apple_sart_suspend_late(sart->dev), 0);
+		KUNIT_ASSERT_TRUE(test, sart->saved_valid);
+		sart_test_power_loss(t);
+		pm_set_resume_via_firmware();
+		KUNIT_ASSERT_EQ(test, apple_sart_resume_noirq(sart->dev), 0);
+	} else {
+		apple_sart_save_now(sart);
+		sart_test_power_loss(t);
+		apple_sart_restore(sart);
+	}
+	sart_test_check(test, t);
+}
+
+/* Wake has already written an unowned copy back before the client revokes. */
+static void sart_test_idle_overlap(struct kunit *test, bool firmware, u32 page)
+{
+	struct sart_test *t = sart_test_new(test, test->param_value);
+	struct apple_sart *sart = &t->sart;
+	u8 allow = t->ver->allow;
+
+	if (firmware)
+		sart_test_pm_firmware_sleep(test, t);
+
+	sart_test_preload(t, 3, allow, 5, 2);
+	sart->protected_entries = BIT(3);
+	KUNIT_ASSERT_EQ(test, apple_sart_add_allowed_region(sart, 0x5000, 0x2000), 0);
+	KUNIT_ASSERT_EQ(test, apple_sart_add_allowed_region(sart, 0x5000, 0x2000), 0);
+	KUNIT_ASSERT_EQ(test, apple_sart_add_allowed_region(sart, 0x6000, 0x2000), 0);
+	sart_test_model(t, 0, allow, 5, 2);
+	sart_test_model(t, 1, allow, 5, 2);
+	sart_test_model(t, 2, allow, 6, 2);
+	sart_test_preload(t, 4, allow, page, 2);
+	sart_test_preload(t, 15, allow, 7, 1);
+	sart_test_wake(test, t, firmware);
+
+	KUNIT_ASSERT_EQ(test, apple_sart_remove_allowed_region(sart, 0x5000, 0x2000), -EIO);
+	KUNIT_EXPECT_EQ(test, sart->used_entries, BIT(0) | BIT(1) | BIT(2));
+	KUNIT_EXPECT_EQ(test, sart->saved[0].flags, allow);
+	KUNIT_EXPECT_EQ(test, sart->saved[4].paddr, SART_TEST_PG(page));
+	sart_test_check(test, t);
+
+	/* Only the unowned overlap goes away. The adjacent entry is harmless. */
+	sart_test_preload(t, 4, 0, 0, 0);
+	KUNIT_ASSERT_EQ(test, apple_sart_remove_allowed_region(sart, 0x5000, 0x2000), 0);
+	KUNIT_EXPECT_EQ(test, sart->used_entries, BIT(1) | BIT(2));
+	KUNIT_EXPECT_EQ(test, sart->protected_entries, BIT(3));
+	KUNIT_EXPECT_EQ(test, sart->saved[0].flags, 0);
+	KUNIT_EXPECT_EQ(test, sart->saved[4].flags, 0);
+	sart_test_model(t, 0, 0, 0, 0);
+	sart_test_check(test, t);
+
+	if (t->ver->size_reg) {
+		sart_test_power_loss(t);
+		KUNIT_ASSERT_EQ(test, apple_sart_replay(sart), 0);
+		sart_test_check(test, t);
+	}
+	sart_test_wake(test, t, firmware);
+}
+
+static void sart_test_restore_idle_duplicate(struct kunit *test)
+{
+	sart_test_idle_overlap(test, false, 5);
+}
+
+static void sart_test_resume_idle_duplicate(struct kunit *test)
+{
+	sart_test_idle_overlap(test, true, 5);
+}
+
+static void sart_test_restore_idle_partial(struct kunit *test)
+{
+	sart_test_idle_overlap(test, false, 4);
+	sart_test_idle_overlap(test, false, 6);
+}
+
+static void sart_test_resume_idle_partial(struct kunit *test)
+{
+	sart_test_idle_overlap(test, true, 4);
+	sart_test_idle_overlap(test, true, 6);
+}
+
 /* After wake, a lost live entry cannot corroborate a stale snapshot. */
 static void sart_test_replay_lost_alias(struct kunit *test)
 {
@@ -1473,6 +1559,10 @@ static struct kunit_case sart_test_cases[] = {
 	KUNIT_CASE_PARAM(sart_test_replay_after_remove, sart_test_ver_gen_params),
 	KUNIT_CASE_PARAM(sart_test_restore_saved_alias, sart_test_ver_gen_params),
 	KUNIT_CASE_PARAM(sart_test_resume_saved_aliases, sart_test_ver_gen_params),
+	KUNIT_CASE_PARAM(sart_test_restore_idle_duplicate, sart_test_ver_gen_params),
+	KUNIT_CASE_PARAM(sart_test_resume_idle_duplicate, sart_test_ver_gen_params),
+	KUNIT_CASE_PARAM(sart_test_restore_idle_partial, sart_test_ver_gen_params),
+	KUNIT_CASE_PARAM(sart_test_resume_idle_partial, sart_test_ver_gen_params),
 	KUNIT_CASE(sart_test_replay_lost_alias),
 	KUNIT_CASE_PARAM(sart_test_replay_preserves_post_wake_add, sart_test_ver_gen_params),
 	KUNIT_CASE_PARAM(sart_test_sleep_validate_unsupported, sart_test_ver_gen_params),

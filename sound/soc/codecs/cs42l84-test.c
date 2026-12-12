@@ -1406,6 +1406,7 @@ struct cs42l84_dcid_test_priv {
 	unsigned int done_polls_seen;
 	bool done_never_ready;
 	bool unplug_on_trigger;
+	unsigned int fail_read_reg;
 	unsigned int fail_write_reg;
 	bool fail_write_once;
 	bool fail_write_fired;
@@ -1421,6 +1422,12 @@ static int cs42l84_dcid_test_reg_read(void *context, unsigned int reg,
 
 	if (reg >= CS42L84_TEST_NUM_REGS)
 		return -EINVAL;
+
+	if (priv->fail_read_reg && reg == priv->fail_read_reg) {
+		/* A failed read supplies no valid status. */
+		*val = 0;
+		return -EIO;
+	}
 
 	if (reg == CS42L84_TSRS_PLUG_INT_STATUS) {
 		priv->status1_reads++;
@@ -2070,7 +2077,47 @@ static void cs42l84_test_resume_tip_sense_paths(struct kunit *test)
 			CS42L84_RS_PLUG | CS42L84_RS_UNPLUG);
 }
 
+static void cs42l84_test_irq_sense_read_error(struct kunit *test)
+{
+	struct cs42l84_dcid_test_priv *priv = test->priv;
+	struct cs42l84_private *codec = &priv->cs42l84;
+
+	codec->tip_state = CS42L84_PLUG;
+	codec->ring_state = CS42L84_PLUG;
+	codec->hs_type = SND_JACK_HEADSET;
+	priv->regs[CS42L84_TSRS_PLUG_INT_MASK] = 0xf0;
+	priv->fail_read_reg = CS42L84_TSRS_PLUG_STATUS;
+
+	KUNIT_EXPECT_EQ(test, cs42l84_irq_thread(0, codec), IRQ_HANDLED);
+	KUNIT_EXPECT_EQ(test, codec->tip_state, CS42L84_PLUG);
+	KUNIT_EXPECT_EQ(test, codec->hs_type, SND_JACK_HEADSET);
+	KUNIT_EXPECT_EQ(test, priv->num_writes, 0U);
+
+	codec->ring_detect = true;
+	priv->regs[CS42L84_TSRS_PLUG_INT_MASK] = 0xfc;
+	KUNIT_EXPECT_EQ(test, cs42l84_irq_thread(0, codec), IRQ_HANDLED);
+	KUNIT_EXPECT_EQ(test, priv->remote_btn1_reads, 1U);
+	KUNIT_EXPECT_EQ(test, codec->ring_state, CS42L84_PLUG);
+	KUNIT_EXPECT_EQ(test, codec->tip_state, CS42L84_PLUG);
+	KUNIT_EXPECT_EQ(test, codec->hs_type, SND_JACK_HEADSET);
+	KUNIT_EXPECT_EQ(test, priv->num_writes, 0U);
+}
+
+static void cs42l84_test_irq_mask_read_error(struct kunit *test)
+{
+	struct cs42l84_dcid_test_priv *priv = test->priv;
+
+	priv->fail_read_reg = CS42L84_TSRS_PLUG_INT_MASK;
+	priv->regs[CS42L84_TSRS_PLUG_STATUS] = CS42L84_TSRS_PLUG_VAL_MASK;
+	KUNIT_EXPECT_EQ(test, cs42l84_irq_thread(0, &priv->cs42l84), IRQ_HANDLED);
+	KUNIT_EXPECT_EQ(test, priv->cs42l84.tip_state, CS42L84_UNPLUG);
+	KUNIT_EXPECT_EQ(test, priv->cs42l84.hs_type, 0);
+	KUNIT_EXPECT_EQ(test, priv->num_writes, 0U);
+}
+
 static struct kunit_case cs42l84_dcid_test_cases[] = {
+	KUNIT_CASE(cs42l84_test_irq_sense_read_error),
+	KUNIT_CASE(cs42l84_test_irq_mask_read_error),
 	KUNIT_CASE(cs42l84_test_dcid_decode_raw),
 	KUNIT_CASE_PARAM(cs42l84_test_dcid_calc_ohms, cs42l84_dcid_calc_gen_params),
 	KUNIT_CASE(cs42l84_test_dcid_unplugged),

@@ -1112,22 +1112,10 @@ static struct snd_soc_dai_driver cs42l84_dai = {
 		.ops = &cs42l84_ops,
 };
 
-struct cs42l84_irq_params {
-	u16 status_addr;
-	u16 mask_addr;
-	u8 mask;
-};
-
-static const struct cs42l84_irq_params irq_params_table[] = {
-	{CS42L84_TSRS_PLUG_INT_STATUS, CS42L84_TSRS_PLUG_INT_MASK,
-		CS42L84_TSRS_PLUG_VAL_MASK}
-};
-
 /*
  * Poll for Apple remote button pulses while a mic-equipped headset is
- * attached. CS42L84 has no known interrupt source for these (the only
- * entry in irq_params_table is TSRS plug/unplug), so this polls the two
- * empirically-discovered status bits at CS42L84_REMOTE_POLL_MS cadence and
+ * attached. CS42L84 has no known interrupt source for these pulses,
+ * so this polls two status bits every CS42L84_REMOTE_POLL_MS and
  * reports a press/release pair for each rising edge, matching how the
  * CS42L83 reports its volume pulses. The work is freezable so it does not
  * touch the codec across system suspend.
@@ -1830,23 +1818,13 @@ static void cs42l84_set_interrupt_masks(struct cs42l84_private *cs42l84,
 static irqreturn_t cs42l84_irq_thread(int irq, void *data)
 {
 	struct cs42l84_private *cs42l84 = (struct cs42l84_private *)data;
-	unsigned int stickies[1];
-	unsigned int masks[1];
-	unsigned int reg;
+	unsigned int mask, reg;
 	u8 current_tip_state;
 	u8 current_ring_state;
-	int i;
 
 	guard(mutex)(&cs42l84->irq_lock);
-	/* Read sticky registers to clear interrupt */
-	for (i = 0; i < ARRAY_SIZE(stickies); i++) {
-		regmap_read(cs42l84->regmap, irq_params_table[i].status_addr,
-				&(stickies[i]));
-		regmap_read(cs42l84->regmap, irq_params_table[i].mask_addr,
-				&(masks[i]));
-		stickies[i] = stickies[i] & (~masks[i]) &
-				irq_params_table[i].mask;
-	}
+	/* Acknowledge sticky edges. Only live sense determines plug state. */
+	regmap_read(cs42l84->regmap, CS42L84_TSRS_PLUG_INT_STATUS, &reg);
 
 	if (cs42l84->ring_detect) {
 		/*
@@ -1856,7 +1834,8 @@ static irqreturn_t cs42l84_irq_thread(int irq, void *data)
 		 * asserted for good.
 		 */
 		regmap_read(cs42l84->regmap, CS42L84_REMOTE_BUTTON_STATUS1, &reg);
-		regmap_read(cs42l84->regmap, CS42L84_TSRS_PLUG_STATUS, &reg);
+		if (regmap_read(cs42l84->regmap, CS42L84_TSRS_PLUG_STATUS, &reg))
+			return IRQ_HANDLED;
 		current_ring_state = (((char)reg) &
 		      (CS42L84_RS_PLUG | CS42L84_RS_UNPLUG)) >>
 		      CS42L84_RS_PLUG_SHIFT;
@@ -1882,15 +1861,19 @@ static irqreturn_t cs42l84_irq_thread(int irq, void *data)
 		return IRQ_HANDLED;
 	}
 
-	/* When handling plug sene IRQs, we only care about EITHER tip OR ring.
+	/* When handling plug sense IRQs, we only care about EITHER tip OR ring.
 	 * Ring is useless on remove, and is only useful on insert for
 	 * detecting if the plug state has changed AFTER we have handled the
 	 * tip sense IRQ, e.g. if the plug was not fully seated within the tip
 	 * sense debounce time.
 	 */
 
-	if ((~masks[0]) & irq_params_table[0].mask) {
-		regmap_read(cs42l84->regmap, CS42L84_TSRS_PLUG_STATUS, &reg);
+	if (regmap_read(cs42l84->regmap, CS42L84_TSRS_PLUG_INT_MASK, &mask))
+		return IRQ_HANDLED;
+
+	if (~mask & CS42L84_TSRS_PLUG_VAL_MASK) {
+		if (regmap_read(cs42l84->regmap, CS42L84_TSRS_PLUG_STATUS, &reg))
+			return IRQ_HANDLED;
 
 		current_tip_state = (((char) reg) &
 		      (CS42L84_TS_PLUG | CS42L84_TS_UNPLUG)) >>
@@ -1911,10 +1894,10 @@ static irqreturn_t cs42l84_irq_thread(int irq, void *data)
 				 * Thanks to debounce, this should reliably indicate if the tip
 				 * was disconnected at any point during the detection procedure.
 				 */
-				regmap_read(cs42l84->regmap, CS42L84_TSRS_PLUG_STATUS, &reg);
-				current_tip_state = (((char) reg) &
-				      (CS42L84_TS_PLUG | CS42L84_TS_UNPLUG)) >>
-				      CS42L84_TS_PLUG_SHIFT;
+				current_tip_state = cs42l84->tip_state;
+				if (!regmap_read(cs42l84->regmap, CS42L84_TSRS_PLUG_STATUS, &reg))
+					current_tip_state = FIELD_GET(CS42L84_TS_PLUG |
+								      CS42L84_TS_UNPLUG, reg);
 				if (current_tip_state != CS42L84_PLUG) {
 					dev_dbg(cs42l84->dev, "Wobbly connection, detection invalidated\n");
 					cs42l84->tip_state = CS42L84_UNPLUG;

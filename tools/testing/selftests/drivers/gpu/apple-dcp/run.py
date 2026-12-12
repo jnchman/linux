@@ -162,6 +162,7 @@ def main():
     tests.append(('display', 'hdmi-frl-service', display.hdmi_converter, ((),), ()))
     tests.append(('display', 'hdmi-bt2020-catalog', display.hdmi_colors, ((),), ()))
     tests.append(('audio', 'hdmi-audio-rates', audio.hdmi_audio_rates, ((),), ()))
+    tests.append(('edid', 'hdmi-forum-edid', edid.hdmi_extensions, ((),), ()))
     transaction_tests = transaction.controls(root) + accounting.controls(root)
     tests.extend(('lifecycle', name, lambda r, u=unit: u, cases, flags)
                  for name, unit, cases, flags in transaction_tests)

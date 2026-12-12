@@ -358,6 +358,100 @@ int main(void)
 '''
 
 
+def v27_edr_precision(root):
+    """Check the v27 brightness and scale together against host binary64."""
+    apple = root / 'drivers/gpu/drm/apple'
+    template = (apple / 'iomfb_template.c').read_text()
+    header = (apple / 'dcp-edr.h').read_text()
+    header = '\n'.join(line for line in header.splitlines() if not line.startswith('#include'))
+    header = header.replace('static inline ', 'static inline __attribute__((unused)) ')
+    return r'''
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <string.h>
+typedef uint32_t u32;
+typedef uint64_t u64;
+typedef int64_t ktime_t, s64;
+#define U32_MAX UINT32_MAX
+#define GENMASK_ULL(h,l) ((1ULL << ((h)+1)) - 1)
+#define min(a,b) ((a)<(b)?(a):(b))
+#define min_t(t,a,b) min((t)(a),(t)(b))
+#define clamp(x,l,h) ((x)<(l)?(l):min(x,h))
+#define clamp_t(t,x,l,h) clamp((t)(x),(t)(l),(t)(h))
+#define div_u64(a,b) ((a)/(b))
+#define div64_u64(a,b) ((a)/(b))
+#define mul_u64_u64_shr(a,b,s) ((u64)(((__uint128_t)(a)*(b))>>(s)))
+#define READ_ONCE(x) (x)
+#define WRITE_ONCE(x,v) ((x)=(v))
+#define ktime_get() 0
+#define ktime_us_delta(a,b) ((a)-(b))
+#define mod_delayed_work(...) ((void)0)
+struct apple_dcp {
+    struct { u32 peak_nits, edr_ceiling; } panel;
+    u32 edr_hm, edr_sdr;
+    bool output_edr, edr_sent, edr_restart, edr_ramping, v27_blm_edr;
+    ktime_t edr_step;
+};
+struct dcp_swap_v27 {
+    u64 brightness_nits, edr_scale, edr_headroom, bl_limit;
+    unsigned char bl_flags[6], brightness_update;
+};
+''' + header + '\n' + block(template, 'static void dcp_edr_prepare_v27(') + r'''
+static double decode(u64 bits)
+{
+    double value;
+    memcpy(&value, &bits, sizeof(value));
+    return value;
+}
+
+static void check(u32 sdr, u32 previous)
+{
+    struct apple_dcp d = {.panel = {1600, 8000}, .output_edr = true, .edr_hm = previous};
+    struct dcp_swap_v27 swap = {0};
+
+    dcp_edr_prepare_v27(&d, &swap, true, sdr);
+    if (!sdr) {
+        assert(!swap.brightness_update && !swap.edr_scale && !d.edr_ramping);
+        return;
+    }
+    assert(swap.brightness_update && swap.bl_flags[2] && swap.bl_flags[4]);
+    u32 hm = d.edr_hm;
+    u32 mnits = sdr * hm;
+    assert(hm >= 1000 && hm <= 8000 && mnits <= 1600000);
+    assert(decode(swap.edr_scale) == 1000.0 / hm);
+    assert(decode(swap.edr_headroom) == hm / 1000.0);
+    assert(swap.bl_flags[1] == (mnits * 13 > 4000000));
+    if (swap.bl_flags[1])
+        assert(decode(swap.bl_limit) == mnits * 13 / 10000.0);
+    assert(decode(swap.brightness_nits) == mnits / 1000.0);
+    double white = decode(swap.brightness_nits) * decode(swap.edr_scale);
+    assert(white > sdr - 1e-9 && white < sdr + 1e-9);
+}
+
+int main(int argc, char **argv)
+{
+    assert(argc == 2);
+    if (!strcmp(argv[1], "low")) {
+        check(0, 1998);
+        check(1, 1998);
+    } else if (!strcmp(argv[1], "limit")) {
+        /* One minimum ramp step gives 307.8 nits, then 307.6. */
+        check(200, 1538);
+        check(200, 1537);
+    } else {
+        assert(!strcmp(argv[1], "sweep"));
+        for (u32 sdr = 1; sdr <= 500; sdr++) {
+            check(sdr, 1000);
+            check(sdr, 3172);
+            check(sdr, 8000);
+        }
+    }
+    return 0;
+}
+'''
+
+
 def backlight(root):
     header = (root / 'drivers/gpu/drm/apple/dcp_backlight.h').read_text()
     header = '\n'.join(line for line in header.splitlines()

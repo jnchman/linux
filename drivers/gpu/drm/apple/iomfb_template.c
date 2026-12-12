@@ -422,11 +422,12 @@ static void dcp_edr_prepare_v27(struct apple_dcp *dcp, struct dcp_swap_v27 *swap
 	us = clamp_t(s64, ktime_us_delta(now, dcp->edr_step), 0, DCP_EDR_HOLDOFF_US);
 	next = dcp_edr_next_timed(cur, target, cap, prev_sdr, sdr, us);
 	dcp->edr_step = now;
-	bri = (u64)sdr * next / DCP_EDR_UNITY;
+	/* Keep brightness in millinits to match the reciprocal scale. */
+	bri = (u64)sdr * next;
 	/* No BLM settle for the frame this swap shows (iomfb_v27_blm_on_displayed()). */
 	WRITE_ONCE(dcp->v27_blm_edr, true);
 	swap->brightness_update = 1;
-	swap->brightness_nits = dcp_binary64_ratio(bri, 1);
+	swap->brightness_nits = dcp_binary64_ratio(bri, DCP_EDR_UNITY);
 	swap->bl_flags[2] = 1;
 	swap->edr_scale = dcp_binary64_ratio(DCP_EDR_UNITY, next);
 	/* macOS sends the headroom on the way down too. */
@@ -439,9 +440,9 @@ static void dcp_edr_prepare_v27(struct apple_dcp *dcp, struct dcp_swap_v27 *swap
 		swap->edr_headroom = dcp_binary64_ratio(1, 1);
 		dcp->edr_sent = false;
 	}
-	if (bri * 13 > 4000) {
+	if (bri * 13 > 4000 * DCP_EDR_UNITY) {
 		swap->bl_flags[1] = 1;
-		swap->bl_limit = dcp_binary64_ratio(bri * 13, 10);
+		swap->bl_limit = dcp_binary64_ratio(bri * 13, 10 * DCP_EDR_UNITY);
 	}
 	/* Back at 1.0 without EDR: leave the firmware's values alone again. */
 	dcp->edr_hm = (!dcp->output_edr && next == DCP_EDR_UNITY) ? 0 : next;

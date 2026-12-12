@@ -3326,8 +3326,11 @@ int iomfb_v27_select_mode(struct apple_dcp *dcp, bool adaptive, u32 minimum, boo
 	sel->transaction.release = iomfb_selection_release;
 	sel->mode = dcp->mode;
 	sel->armed = dcp->vrr_enabled || dcp->vrr_floor.uncertain;
-	sel->adaptive = adaptive || sel->armed;
-	sel->minimum = minimum;
+	/* A clamshell pipe may still remember the last external floor. */
+	sel->adaptive = (adaptive || sel->armed) &&
+			(dcp->fixed_connector_type != DRM_MODE_CONNECTOR_eDP ||
+			 (dcp->clamshell && dcp->connector_type == DRM_MODE_CONNECTOR_USB));
+	sel->minimum = sel->adaptive ? minimum : 0;
 	init_completion(&sel->done);
 	kref_init(&sel->ref);
 	kref_get(&sel->ref);
@@ -4802,6 +4805,7 @@ int dcp_modes_replace(struct apple_dcp *dcp, struct dcp_parse_ctx *ctx,
 	/* Not the panel's notch and rules while its pipe drives a Type-C display. */
 	panel = dcp->fixed_connector_type == DRM_MODE_CONNECTOR_eDP &&
 		!(dcp->clamshell && dcp->connector_type == DRM_MODE_CONNECTOR_USB);
+	ctx->swap_paced_panel = panel && dcp->fw_compat == DCP_FIRMWARE_V_27_0;
 	modes = enumerate_modes(ctx, &nr_modes, dcp->width_mm, dcp->height_mm,
 				panel ? dcp->notch_height : 0, panel,
 				h17p_external);
@@ -4817,8 +4821,7 @@ int dcp_modes_replace(struct apple_dcp *dcp, struct dcp_parse_ctx *ctx,
 		return -EINVAL;
 	} else {
 		/* A notched panel offers both geometries of its timings. */
-		if (dcp->fixed_connector_type == DRM_MODE_CONNECTOR_eDP &&
-		    dcp->notch_rows && dcp_notch_dynamic(dcp)) {
+		if (panel && dcp->notch_rows && dcp_notch_dynamic(dcp)) {
 			ret = dcp_notch_add_twins(&modes, &nr_modes, dcp->notch_rows,
 						  &panel_rows);
 			if (ret) {
@@ -5107,7 +5110,9 @@ int dcp_get_modes(struct drm_connector *connector)
 		return 0;
 	}
 	dcp = platform_get_drvdata(pdev);
-	fw27_panel = dcp->fw_compat == DCP_FIRMWARE_V_27_0 && dcp_has_panel(dcp);
+	fw27_panel = dcp->fw_compat == DCP_FIRMWARE_V_27_0 &&
+		     dcp->fixed_connector_type == DRM_MODE_CONNECTOR_eDP &&
+		     !(dcp->clamshell && dcp->connector_type == DRM_MODE_CONNECTOR_USB);
 	if (iomfb_is_m4(dcp)) {
 		struct drm_display_mode fixed, free;
 		bool preferred;
@@ -5392,18 +5397,14 @@ edid_done:
 			continue;
 		published_180hz |= modes[i].automatic_rgb8_quirk;
 		published++;
-		adaptive = modes[i].vrr;
-		low = modes[i].min_vrr;
-		high = modes[i].max_vrr;
-		/* @mode belongs to the connector now: use the driver's copy. */
-		if (!adaptive)
-			adaptive = dcp_refresh_swap_paced(
-				(u32)drm_mode_vrefresh(&modes[i].mode) << 16,
-				false, fw27_panel, &low, &high);
+		adaptive = (!modes[i].swap_paced || fw27_panel) &&
+			   dcp_mode_refresh_range(&modes[i], &low, &high);
 		if (adaptive) {
 			u16 lo = DIV_ROUND_UP(low, 1U << 16);
 			u16 hi = high >> 16;
 
+			if (lo > hi)
+				continue;
 			if (!min_vfreq || lo < min_vfreq)
 				min_vfreq = lo;
 			if (hi > max_vfreq)
@@ -5432,7 +5433,7 @@ modes_done:
 	 * resets display_info.
 	 */
 	if (vrr_capable && max_vfreq &&
-	    !connector->display_info.monitor_range.max_vfreq) {
+	    (fw27_panel || !connector->display_info.monitor_range.max_vfreq)) {
 		connector->display_info.monitor_range.min_vfreq = min_vfreq;
 		connector->display_info.monitor_range.max_vfreq = max_vfreq;
 	}
@@ -6418,7 +6419,16 @@ bool dcp_paced_rates(struct apple_dcp *dcp)
 
 static bool dcp_mode_is_promotion(const struct drm_display_mode *mode)
 {
-	return dcp_refresh_is_promotion((u32)drm_mode_vrefresh(mode) << 16);
+	if (mode->clock <= 0 || !mode->htotal || !mode->vtotal)
+		return false;
+	return dcp_refresh_is_promotion(div_u64((u64)mode->clock * 1000 << 16,
+					       (u32)mode->htotal * mode->vtotal));
+}
+
+static bool dcp_timing_is_promotion(const struct dcp_display_mode *mode)
+{
+	return mode->rate ? dcp_refresh_is_promotion(mode->rate) :
+			    dcp_mode_is_promotion(&mode->mode);
 }
 
 /* The timing the DCP runs for @found: its own, or for a paced rate the 120 Hz one. */
@@ -6428,13 +6438,13 @@ dcp_paced_base(struct apple_dcp *dcp, const struct dcp_display_mode *modes,
 {
 	unsigned int i;
 
-	if (!dcp_paced_rates(dcp) || dcp_mode_is_promotion(&found->mode))
+	if (!dcp_paced_rates(dcp) || dcp_timing_is_promotion(found))
 		return found;
 	for (i = 0; i < count; i++)
 		if (!modes[i].automatic_rgb8_quirk &&
 		    modes[i].mode.hdisplay == found->mode.hdisplay &&
 		    modes[i].mode.vdisplay == found->mode.vdisplay &&
-		    dcp_mode_is_promotion(&modes[i].mode))
+		    dcp_timing_is_promotion(&modes[i]))
 			return &modes[i];
 	/* No 120 Hz timing of its size: dcp_mode_settable() refuses it. */
 	return found;

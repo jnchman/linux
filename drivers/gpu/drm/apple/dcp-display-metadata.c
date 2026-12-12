@@ -527,9 +527,10 @@ const struct drm_edid *dcp_panel_edid(const struct dcp_display_metadata *metadat
 		pixels = (u32)mode.htotal * mode.vtotal;
 		low = div_u64((u64)mode.clock * 1000, pixels);
 		high = DIV_ROUND_UP_ULL((u64)mode.clock * 1000, pixels);
-		if (entry->vrr && entry->min_vrr && entry->min_vrr <= entry->max_vrr) {
-			low = entry->min_vrr >> 16;
-			high = DIV_ROUND_UP_ULL(entry->max_vrr, 1U << 16);
+		/* EDID encloses the range. DRM's usable whole Hz lie inside it. */
+		if (dcp_mode_refresh_range(entry, &low, &high)) {
+			low >>= 16;
+			high = DIV_ROUND_UP_ULL(high, 1U << 16);
 		}
 		min_v = min(min_v, low);
 		max_v = max(max_v, high);

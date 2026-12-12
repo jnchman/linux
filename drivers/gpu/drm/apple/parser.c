@@ -1226,19 +1226,35 @@ static int parse_mode(struct dcp_parse_ctx *handle,
 	if (is_virtual)
 		return -EINVAL;
 
-	/*
-	 * External H17P stays fixed. Zero placeholders, from firmware that
-	 * uses them (zero_vrr_range_fallback), are also an absent range; a
-	 * partial or duplicate pair must not enable fallback.
-	 */
-	vrr_fallback = !vrr_seen || (vrr_seen == 3 && handle->zero_vrr_range_fallback);
-	if (!external_sdr && !vrr_ambiguous)
-		out->vrr = dcp_refresh_range(vert.precise_sync_rate, min_vrr,
-					     max_vrr, internal && vrr_fallback,
-					     &out->min_vrr, &out->max_vrr);
-	out->needs_timestamps = dcp_refresh_needs_deadline(vert.precise_sync_rate,
-							   out->vrr, internal,
-							   handle->internal_present_deadline);
+	out->rate = vert.precise_sync_rate;
+	if (vrr_ambiguous || (vrr_seen && vrr_seen != 3))
+		out->range_source = DCP_RANGE_INVALID;
+	else if (!vrr_seen)
+		out->range_source = DCP_RANGE_ABSENT;
+	else if (!min_vrr && !max_vrr)
+		out->range_source = DCP_RANGE_ZERO;
+	else if (dcp_refresh_range(out->rate, min_vrr, max_vrr, false,
+				   &out->min_vrr, &out->max_vrr))
+		out->range_source = DCP_RANGE_REPORTED;
+	else
+		out->range_source = DCP_RANGE_INVALID;
+
+	/* An explicit panel range describes pacing, not parameter 15 support. */
+	vrr_fallback = out->range_source == DCP_RANGE_ABSENT ||
+		       (out->range_source == DCP_RANGE_ZERO && handle->zero_vrr_range_fallback);
+	if (internal && handle->swap_paced_panel) {
+		out->swap_paced = out->range_source == DCP_RANGE_REPORTED ||
+				  (out->range_source != DCP_RANGE_INVALID &&
+				   dcp_refresh_is_promotion(out->rate));
+	} else if (!external_sdr) {
+		out->vrr = out->range_source == DCP_RANGE_REPORTED ||
+			   (internal && vrr_fallback &&
+			    dcp_refresh_range(out->rate, 0, 0, true,
+					      &out->min_vrr, &out->max_vrr));
+	}
+	out->needs_timestamps =
+		dcp_refresh_needs_deadline(out->rate, out->vrr || out->swap_paced, internal,
+					   handle->internal_present_deadline);
 
 	clock = calculate_clock(&horiz, &vert);
 	if (!clock || clock > INT_MAX)

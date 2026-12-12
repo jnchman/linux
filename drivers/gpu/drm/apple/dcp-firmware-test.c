@@ -600,6 +600,12 @@ static void dcp_firmware_27_t6030_boot_rate(struct kunit *test)
 		hw = of_device_get_match_data(&dev);
 		KUNIT_ASSERT_NOT_NULL(test, hw);
 		KUNIT_EXPECT_FALSE(test, hw->only_120hz_modes);
+		dcp->hw = *hw;
+		dcp->panel.width_mm = 345;
+		KUNIT_EXPECT_FALSE(test, dcp_paced_rates(dcp));
+		for (i = 0; i < ARRAY_SIZE(timings); i++)
+			KUNIT_EXPECT_EQ(test, dcp_mode_valid(&connector->base, &catalog[i].mode),
+					MODE_OK);
 	}
 
 	/* The catalogue is the test's. */

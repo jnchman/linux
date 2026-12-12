@@ -1829,9 +1829,11 @@ static u32 dcp_panel_paced_min(struct apple_dcp *dcp, const struct dcp_display_m
 {
 	u32 low, high, min = 0;
 
-	for (unsigned int i = 0; i < count && dcp->fw_compat == DCP_FIRMWARE_V_27_0; i++)
-		if (dcp_refresh_swap_paced((u32)drm_mode_vrefresh(&modes[i].mode) << 16,
-					   modes[i].vrr, dcp_has_panel(dcp), &low, &high))
+	if (dcp->fw_compat != DCP_FIRMWARE_V_27_0 || !dcp_has_panel(dcp))
+		return 0;
+	for (unsigned int i = 0; i < count; i++)
+		if (modes[i].swap_paced && dcp_mode_refresh_range(&modes[i], &low, &high) &&
+		    (!min || (low >> 16) < min))
 			min = low >> 16;
 	return min;
 }

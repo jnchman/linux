@@ -2679,6 +2679,10 @@ enum { dcpep_set_parameter_dcp, dcpep_set_digital_out_mode };
 struct apple_dcp {
     bool vrr_enabled;
     struct { bool uncertain; } vrr_floor;
+    int fixed_connector_type, connector_type;
+    bool clamshell;
+#define DRM_MODE_CONNECTOR_eDP 1
+#define DRM_MODE_CONNECTOR_USB 2
     struct dcp_set_digital_out_mode_req mode;
     int v27_methods[2];
 };
@@ -2782,6 +2786,14 @@ int main(void)
         }
         assert(params == 1 && digital == issued && completed == 1 && freed == 1);
     }
+    d.fixed_connector_type = DRM_MODE_CONNECTOR_eDP;
+    d.vrr_enabled = true;
+    replies[1] = OK;
+    assert(!select_mode(&d, true, false) && !params && digital == 1 && !d.vrr_enabled);
+    d.clamshell = true;
+    d.connector_type = DRM_MODE_CONNECTOR_USB;
+    replies[0] = OK;
+    assert(!select_mode(&d, true, false) && params == 1 && digital == 1 && d.vrr_enabled);
     reject = true;
     assert(select_mode(&d, true, false) == -EBUSY && freed == 1 && !completed);
     assert(!select_mode(&d, false, true) && !digital && !params);

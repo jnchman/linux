@@ -430,9 +430,7 @@ def panel_identity(root, output=None):
     helpers = '\n'.join(block(source, name) for name in (
         'void dcp_panel_metadata_replace(', 'static bool dcp_panel_edid_has_identity(', 'void dcp_panel_edid_receive(', 'bool dcp_panel_metadata_current(',
         'const struct drm_edid *dcp_panel_edid_snapshot('))
-    # A desktop 26.6 panel is not paced (dcp_panel_paced_min() is firmware 27's).
-    helpers = ('static u32 dcp_panel_paced_min(struct apple_dcp *d, const struct dcp_display_mode *m,'
-               ' unsigned int n) { (void)d; (void)m; (void)n; return 0; }\n') + helpers
+    helpers = block(source, 'static u32 dcp_panel_paced_min(') + helpers
     backend = (root / 'drivers/gpu/drm/apple/iomfb_v26_6_desktop.c').read_text()
     dictionary = block((root/'drivers/gpu/drm/apple/parser.c').read_text(), 'static int parse_panel_edid_value(')
     dictionary += block((root/'drivers/gpu/drm/apple/parser.c').read_text(), 'int parse_panel_edid_data(')
@@ -444,6 +442,7 @@ def panel_identity(root, output=None):
     bindings = '\n'.join(line for line in block(backend, 'static const iomfb_cb_handler cb_handlers[').splitlines()
                          if '[413]' in line or '[552]' in line or '[561]' in line)
     unit = code + r'''
+#define DCP_FIRMWARE_V_27_0 6
 #define DCP_FIRMWARE_V_26_6_DESKTOP 5
 #define trace_iomfb_callback(...) ((void)0)
 #define dcp_trace_panel_property(...) ((void)0)
@@ -483,6 +482,22 @@ int main(int argc, char **argv)
     modes[0].vrr=true;modes[0].min_vrr=24U<<16;modes[0].max_vrr=120U<<16;
     u64 generation=99;
     desktop.adt=(struct dcp_display_metadata){.manufacturer="APP",.product=0x616};
+    /* EDID rounds outwards, the usable connector range rounds inwards. */
+    {
+        struct dcp_display_mode panel = modes[1];
+        panel.rate = 120U << 16;
+        panel.swap_paced = true;
+        panel.min_vrr = (24U << 16) + 16384;
+        panel.max_vrr = (120U << 16) - 7864;
+        d.fw_compat = DCP_FIRMWARE_V_27_0;
+        const struct drm_edid *e = dcp_panel_edid_snapshot(&d, &panel, 1, &generation);
+        assert(!IS_ERR(e) && drm_edid_valid(e));
+        assert(e->raw.features & DRM_EDID_FEATURE_CONTINUOUS_FREQ);
+        assert(e->raw.detailed_timings[3].data.other_data.data.range.min_vfreq == 24);
+        assert(e->raw.detailed_timings[3].data.other_data.data.range.max_vfreq == 120);
+        drm_edid_free(e);
+        d.fw_compat = DCP_FIRMWARE_V_26_6_DESKTOP;
+    }
     /* A peak above the SDR range adds the HDR block: 1600 cd/m2 is code 160. */
     d.panel.peak_nits=1600;
     const struct drm_edid *hdr=dcp_panel_edid_snapshot(&d,modes,3,&generation);

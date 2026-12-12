@@ -799,6 +799,8 @@ int main(void)
     assert(m[0].mode.vsync_start == 1911 && m[0].mode.vsync_end == 1919 && m[0].mode.vtotal == 1961);
     assert(!dcp_notch_add_twins(&m, &n, 64, &panel));
     assert(n == 2 && panel == 1864 && dcp_notch_twin_count(m, n) == 1);
+    assert(m[0].rate == m[1].rate && m[0].range_source == m[1].range_source);
+    assert(m[0].swap_paced == m[1].swap_paced && m[0].vrr == m[1].vrr);
     assert(!m[0].notch_free && m[1].notch_free && m[0].notch_twin && !m[1].notch_twin);
     /* get_modes() gives the twin its physical height: adj-height-mm, else scaled by rows. */
     assert(m[0].mode.height_mm == 212 && m[1].mode.height_mm == 212);

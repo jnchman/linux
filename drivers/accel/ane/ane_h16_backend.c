@@ -853,6 +853,35 @@ static void ane_h16_unpark(struct ane_h16_device *h)
 		 h->resume_replayed, restarts);
 }
 
+/*
+ * Runtime PM resumes the DART suppliers before calling the ANE resume
+ * callback. The check in ane_h16_power_up() is too late for their first
+ * register access. Hold the shared system domain through supplier resume
+ * and let the normal power-up path take its own reference.
+ *
+ * With sys_parent the first domain is the CPU, not the shared parent.
+ * Do not power that child before its DARTs.
+ */
+static int ane_h16_runtime_get(struct ane_h16_device *h)
+{
+	struct device *sys;
+	int ret;
+
+	if (!READ_ONCE(h->rpm_enabled) || h->boot.soc->sys_parent)
+		return pm_runtime_resume_and_get(h->dev);
+
+	sys = h->power[0];
+	ret = pm_runtime_resume_and_get(sys);
+	if (ret < 0)
+		return ret;
+
+	ret = apple_pmgr_ps_verify_state(sys, true);
+	if (!ret || ret == -EOPNOTSUPP)
+		ret = pm_runtime_resume_and_get(h->dev);
+	pm_runtime_put_sync(sys);
+	return ret;
+}
+
 static void ane_h16_wake_put(void *ctx)
 {
 	struct ane_h16_device *h = ctx;
@@ -880,7 +909,7 @@ static int ane_h16_session_wake(void *ctx, bool *held)
 	/* The system is going to sleep or coming back: PM_POST_SUSPEND wakes waiters. */
 	if (READ_ONCE(h->in_sleep))
 		return -EAGAIN;
-	ret = pm_runtime_resume_and_get(h->dev);
+	ret = ane_h16_runtime_get(h);
 	if (ret < 0)
 		return ret;
 	/*
@@ -1116,6 +1145,7 @@ static void ane_h16_sleep_resume(struct ane_h16_device *h)
 {
 	bool rpm = READ_ONCE(h->rpm_enabled);
 	bool held = false;
+	int wake_ret = 0;
 	s64 ready, first;
 	u64 start;
 	int ret;
@@ -1126,9 +1156,10 @@ static void ane_h16_sleep_resume(struct ane_h16_device *h)
 	 * needs the device active across its cold boot; take a reference
 	 * outside ane_h16_lock so runtime resume cannot wait on the lock.
 	 */
-	if (rpm && READ_ONCE(h->slept) && READ_ONCE(h->sleep_quarantined) &&
-	    pm_runtime_resume_and_get(h->dev) >= 0)
-		held = true;
+	if (rpm && READ_ONCE(h->slept) && READ_ONCE(h->sleep_quarantined)) {
+		wake_ret = ane_h16_runtime_get(h);
+		held = wake_ret >= 0;
+	}
 	scoped_guard(mutex, &ane_h16_lock) {
 		if (!h->slept)
 			break;
@@ -1146,7 +1177,10 @@ static void ane_h16_sleep_resume(struct ane_h16_device *h)
 		h->resume_replayed = 0;
 		h->resume_cold = !h->boot.soc->sleep_warm || h->sleep_quarantined;
 		h->resume_restarts = 0;
-		if (h->sleep_quarantined && !ane_h16_slept_off(h)) {
+		if (wake_ret < 0) {
+			/* No safe supplier access: leave the engine quarantined. */
+			ret = wake_ret;
+		} else if (h->sleep_quarantined && !ane_h16_slept_off(h)) {
 			/* Not proven off: the old firmware may still run. Keep it. */
 			dev_err(h->dev, "H16 ANE: a domain of the quarantined engine never went off; kept quarantined\n");
 			ret = ane_h16_power_up(h);
@@ -2401,7 +2435,7 @@ int apple_ane_peer_attach(struct apple_ane *ane, const struct apple_ane_peer *pe
 	if (READ_ONCE(h->in_sleep))
 		return -EAGAIN;
 	/* The engine stays up (not parked) while the peer is attached. */
-	ret = pm_runtime_resume_and_get(h->dev);
+	ret = ane_h16_runtime_get(h);
 	if (ret < 0)
 		return ret;
 	mutex_lock(h->session.lock);

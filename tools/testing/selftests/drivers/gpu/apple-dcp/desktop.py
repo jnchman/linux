@@ -504,7 +504,22 @@ int main(int argc, char **argv)
     assert(!IS_ERR(hdr) && drm_edid_valid(hdr) && hdr->size==256);
     assert(!memcmp(hdr->cta,"\x02\x03\x0f\x00\xe3\x05\x80\x00\xe6\x06\x05\x01\xa0\xa0\x00",15));
     drm_edid_free(hdr);
-    d.panel.peak_nits=0;
+    d.fw_compat = DCP_FIRMWARE_V_27_0;
+    hdr = dcp_panel_edid_snapshot(&d, modes, 3, &generation);
+    assert(!IS_ERR(hdr) && hdr->size == 256 && hdr->cta[12] == 160 && !hdr->cta[13]);
+    drm_edid_free(hdr);
+    desktop.adt.max_fall = 800U << 16;
+    hdr = dcp_panel_edid_snapshot(&d, modes, 3, &generation);
+    assert(!IS_ERR(hdr) && hdr->cta[13] == 128);
+    drm_edid_free(hdr);
+    d.panel.peak_nits = 0;
+    desktop.adt.pq = true;
+    hdr = dcp_panel_edid_snapshot(&d, modes, 3, &generation);
+    assert(!IS_ERR(hdr) && hdr->size == 128);
+    drm_edid_free(hdr);
+    desktop.adt.pq = false;
+    desktop.adt.max_fall = 0;
+    d.fw_compat = DCP_FIRMWARE_V_26_6_DESKTOP;
     const struct drm_edid *fallback=dcp_panel_edid_snapshot(&d,modes,3,&generation);
     assert(!IS_ERR(fallback) && drm_edid_valid(fallback) && fallback->size==128);
     if(argc==2) {
@@ -1255,3 +1270,119 @@ int main(void)
 }
 '''
     return prefix + production + suffix
+
+
+def panel_edr_capability(root):
+    """Replay synthetic backlight nodes through the bind and both EDR consumers."""
+    import struct
+    base = root / 'drivers/gpu/drm/apple'
+    dcp = (base / 'dcp.c').read_text()
+    iomfb = (base / 'iomfb.c').read_text()
+    edr = (base / 'dcp-edr.h').read_text()
+    unit = adt_identity(root).split('static const u8 fixture[]')[0]
+    unit += r'''
+typedef uint64_t u64;
+#define U32_MAX UINT32_MAX
+#define DCP_EDR_UNITY 1000U
+#define DCP_FIRMWARE_V_27_0 27
+#define DCP_FIRMWARE_V_26_6_DESKTOP 26
+#define READ_ONCE(x) (x)
+#define WRITE_ONCE(x,y) ((x) = (y))
+#define dev_info(...)
+#define dev_dbg(...)
+#define strscpy(d,s,n) strcpy(d,s)
+#define for_each_compatible_node(n,a,b) for ((n) = (void *)1; (n); (n) = NULL)
+#define of_property_read_string(n,k,l) (*(l) = "adt", 0)
+#define of_address_to_resource(...) 0
+#define resource_size(r) length
+#define memremap(start,size,flags) ((void *)blob)
+#define memunmap(p) ((void)(p))
+#define of_node_put(p) ((void)(p))
+#define dcp_panel_gamut_color_space(g) true
+#define dcp_panel_color_target(g) 0
+#define dcp_fw_swap_has_edr(d) true
+#define dcp_has_panel(d) ((d)->panel.width_mm)
+#define platform_get_drvdata(p) ((p)->dcp)
+#define HDMI_EOTF_SMPTE_ST2084 2
+#define DRM_MODE_COLORIMETRY_BT2020_RGB 9
+#define dcp_crtc_eotf(d,c,k) ((k)->eotf)
+#define dcp_crtc_connector_state(d,c,k) (&(k)->state)
+#define dcp_panel_clear_layer0_curve(d) (++curves)
+struct drm_crtc;
+struct drm_connector_state { unsigned colorspace; };
+struct drm_atomic_commit { struct drm_connector_state state; unsigned eotf; };
+struct resource { int dummy; };
+struct apple_dcp {
+    int fw_compat, notch_height;
+    bool output_edr;
+    struct { u32 minimum, maximum; } brightness;
+    struct { u32 width_mm, height_mm, edr_ceiling, peak_nits, gamut, color_target; } panel;
+    struct { struct dcp_display_metadata adt; } *panel_identity;
+};
+struct platform_device { struct apple_dcp *dcp; };
+static const u8 *blob;
+static size_t length;
+static unsigned curves;
+'''
+    unit += block(edr, 'static inline u32 dcp_edr_ceiling(')
+    unit += block(edr, 'static inline u32 dcp_edr_panel_peak(')
+    unit += block(dcp, 'static void dcp_panel_read_adt(').replace(
+        'struct resource res;', 'struct resource res __attribute__((unused));')
+    unit += block(dcp, 'bool dcp_panel_edr(')
+    for marker in ('static bool dcp_panel_edr_supported(', 'static bool dcp_crtc_bt2020(',
+                   'static void dcp_edr_sync('):
+        unit += block(iomfb, marker)
+    unit += r'''
+int main(void)
+{
+    struct apple_dcp d = {.fw_compat = 27, .panel.width_mm = 345};
+    struct platform_device p = {&d};
+'''
+    def node(props, children=()):
+        out = bytearray(struct.pack('<II', len(props), len(children)))
+        for key, val in props:
+            if isinstance(val, int):
+                val = struct.pack('<I', val)
+            out += key.encode().ljust(32, b'\0') + struct.pack('<I', len(val)) + val
+            out += b'\0' * (-len(out) % 4)
+        return bytes(out) + b''.join(children)
+
+    def bind(peak, expect, ceiling=4 << 16, duplicate=None, minimum=1, maximum=500,
+             cut=0, nested=False, twice=False):
+        props = [('name', b'backlight\0'), ('EDRPotentialHeadroom', ceiling)]
+        if peak is not None:
+            props.append(('LmaxProduct', peak << 16))
+        if duplicate:
+            props.append((duplicate, 2 << 16 if duplicate[0] == 'E' else 1600 << 16))
+        child = node(props)
+        if nested:
+            child = node([('name', b'product\0')], [child])
+        data = node([], [child] * (2 if twice else 1))
+        return '''{
+            static const u8 data[] = {%s};
+            blob = data;
+            length = sizeof(data) - %d;
+            d.brightness.minimum = %d;
+            d.brightness.maximum = %d;
+            dcp_panel_read_adt(&d);
+            assert(d.panel.peak_nits == %d);
+            assert(dcp_panel_edr(&p) == %d);
+            assert(dcp_panel_edr_supported(&d) == %d);
+        }''' % (','.join(map(str, data)), cut, minimum, maximum, expect, bool(expect), bool(expect))
+    unit += bind(1600, 1600)
+    unit += r'''
+    struct drm_atomic_commit commit = {.eotf = 2, .state.colorspace = 9};
+    dcp_edr_sync(&d, NULL, &commit);
+    assert(d.output_edr && curves == 1);
+    commit.state.colorspace = 0;
+    dcp_edr_sync(&d, NULL, &commit);
+    assert(!d.output_edr && curves == 1);
+'''
+    unit += bind(None, 0) + bind(500, 0) + bind(501, 501) + bind(10000, 10000)
+    unit += bind(10001, 0) + bind(1600, 0, ceiling=1 << 16)
+    unit += bind(1600, 0, maximum=0) + bind(1600, 0, minimum=500)
+    unit += bind(1600, 0, nested=True) + bind(1600, 0, twice=True)
+    for key in ('LmaxProduct', 'EDRPotentialHeadroom'):
+        unit += bind(1600, 0, duplicate=key)
+    unit += bind(1600, 1600) + bind(1600, 0, cut=1)
+    return unit + 'return 0; }'

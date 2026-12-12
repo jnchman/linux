@@ -16,6 +16,7 @@ struct dcp_adt_cursor {
 	const u8 *data;
 	size_t pos, size;
 	u32 nodes;
+	bool backlight_seen, headroom_seen, peak_seen, ambiguous;
 };
 
 #define DCP_ADT_MATRIX_SIZE	40
@@ -161,6 +162,10 @@ static int dcp_adt_node(struct dcp_adt_cursor *c, struct dcp_panel_adt *panel,
 	selected = (depth == 1 && !strcmp(node_name, "panel")) ||
 		   (product_parent && !strcmp(node_name, "panel"));
 	backlight = depth == 1 && !strcmp(node_name, "backlight");
+	if (backlight) {
+		c->ambiguous |= c->backlight_seen;
+		c->backlight_seen = true;
+	}
 	/* /product carries raw-panel-serial-number on machines without /panel. */
 	c->pos = props_start;
 	for (u32 i = 0; i < props; i++) {
@@ -180,10 +185,17 @@ static int dcp_adt_node(struct dcp_adt_cursor *c, struct dcp_panel_adt *panel,
 			matrix_valid = !matrix_seen &&
 				dcp_adt_calibration_matrix(prop + 36, size);
 			matrix_seen = true;
-		} else if (backlight && !strcmp(name, "EDRPotentialHeadroom") && size == 4)
-			panel->edr_potential_headroom = get_unaligned_le32(prop + 36);
-		else if (backlight && !strcmp(name, "LmaxProduct") && size == 4)
-			panel->lmax_product = get_unaligned_le32(prop + 36);
+		} else if (backlight && !strcmp(name, "EDRPotentialHeadroom")) {
+			c->ambiguous |= c->headroom_seen || size != 4;
+			c->headroom_seen = true;
+			if (size == 4)
+				panel->edr_potential_headroom = get_unaligned_le32(prop + 36);
+		} else if (backlight && !strcmp(name, "LmaxProduct")) {
+			c->ambiguous |= c->peak_seen || size != 4;
+			c->peak_seen = true;
+			if (size == 4)
+				panel->lmax_product = get_unaligned_le32(prop + 36);
+		}
 		c->pos += 36 + ALIGN((size_t)size, 4);
 	}
 	if (product)
@@ -209,7 +221,14 @@ int dcp_panel_adt_parse(const void *data, size_t size, struct dcp_panel_adt *pan
 
 	if (!data || size > SZ_16M)
 		return -EINVAL;
+	parsed.edr_potential_headroom = 0;
+	parsed.lmax_product = 0;
 	ret = dcp_adt_node(&cursor, &parsed, 0, false);
+	/* Keep the identity even when the backlight description is ambiguous. */
+	if (cursor.ambiguous) {
+		parsed.edr_potential_headroom = 0;
+		parsed.lmax_product = 0;
+	}
 	if (!ret)
 		*panel = parsed;
 	return ret;

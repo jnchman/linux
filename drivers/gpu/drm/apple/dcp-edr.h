@@ -45,6 +45,16 @@ static inline u32 dcp_edr_ceiling(u32 fixed)
 	return hm > DCP_EDR_UNITY && hm <= U32_MAX ? hm : 0;
 }
 
+/* Firmware 27 supplies a 16.16 peak, independent of the SDR user range. */
+static inline u32 dcp_edr_panel_peak(u32 minimum, u32 maximum, u32 ceiling, u32 fixed)
+{
+	u32 peak = fixed >> 16;
+
+	if (!ceiling || minimum >= maximum || peak <= maximum || fixed > (10000U << 16))
+		return 0;
+	return peak;
+}
+
 /* The headroom the panel has above @sdr nits: peak / sdr, up to @ceiling. */
 static inline u32 dcp_edr_target(u32 peak, u32 sdr, u32 ceiling)
 {

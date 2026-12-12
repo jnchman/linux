@@ -939,6 +939,17 @@ static void edr_ceiling_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, dcp_edr_ceiling(U32_MAX), 65535999U);
 }
 
+static void edr_panel_peak_test(struct kunit *test)
+{
+	KUNIT_EXPECT_EQ(test, dcp_edr_panel_peak(0, 500, 0, 1600 << 16), 0U);
+	KUNIT_EXPECT_EQ(test, dcp_edr_panel_peak(0, 0, 4000, 1600 << 16), 0U);
+	KUNIT_EXPECT_EQ(test, dcp_edr_panel_peak(500, 500, 4000, 1600 << 16), 0U);
+	KUNIT_EXPECT_EQ(test, dcp_edr_panel_peak(1, 500, 4000, 500 << 16), 0U);
+	KUNIT_EXPECT_EQ(test, dcp_edr_panel_peak(1, 500, 4000, 501 << 16), 501U);
+	KUNIT_EXPECT_EQ(test, dcp_edr_panel_peak(1, 500, 4000, 10000 << 16), 10000U);
+	KUNIT_EXPECT_EQ(test, dcp_edr_panel_peak(1, 500, 4000, (10000 << 16) + 1), 0U);
+}
+
 static void edr_target_test(struct kunit *test)
 {
 	u32 ceiling = dcp_edr_ceiling(EDR_TEST_CEILING);
@@ -1168,6 +1179,7 @@ static struct kunit_case backlight_cases[] = {
 	KUNIT_CASE(backlight_fade_restart_test),
 	KUNIT_CASE(backlight_fade_blank_test),
 	KUNIT_CASE(edr_ceiling_test),
+	KUNIT_CASE(edr_panel_peak_test),
 	KUNIT_CASE(edr_target_test),
 	KUNIT_CASE(edr_low_end_steady_test),
 	KUNIT_CASE(edr_fade_monotonic_test),

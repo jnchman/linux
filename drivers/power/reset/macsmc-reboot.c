@@ -120,10 +120,12 @@ static int nvmem_cell_set_u8(struct nvmem_cell *cell, u8 val)
 static int macsmc_prepare_atomic(struct sys_off_data *data)
 {
 	struct macsmc_reboot *reboot = data->cb_data;
+	int ret;
 
-	dev_info(reboot->dev, "Preparing SMC for atomic mode\n");
+	ret = apple_smc_enter_atomic(reboot->smc);
+	if (ret)
+		dev_err(reboot->dev, "Failed to prepare SMC for shutdown (%d)\n", ret);
 
-	apple_smc_enter_atomic(reboot->smc);
 	return NOTIFY_OK;
 }
 

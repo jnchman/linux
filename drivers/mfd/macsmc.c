@@ -146,12 +146,12 @@ static void apple_smc_read_sram(struct apple_smc *smc, void *buf, size_t size)
 	memcpy_fromio(buf, smc->shmem.iomem, size);
 }
 
-static int apple_smc_send(struct apple_smc *smc, u64 msg)
+static int apple_smc_send(struct apple_smc *smc, u64 msg, bool atomic)
 {
 	if (IS_ENABLED(CONFIG_MFD_MACSMC_KUNIT_TEST))
-		KUNIT_STATIC_STUB_REDIRECT(apple_smc_send, smc, msg);
+		KUNIT_STATIC_STUB_REDIRECT(apple_smc_send, smc, msg, atomic);
 
-	return apple_rtkit_send_message(smc->rtk, SMC_ENDPOINT, msg, NULL, false);
+	return apple_rtkit_send_message(smc->rtk, SMC_ENDPOINT, msg, NULL, atomic);
 }
 
 static int apple_smc_poll(struct apple_smc *smc)
@@ -162,35 +162,40 @@ static int apple_smc_poll(struct apple_smc *smc)
 	return apple_rtkit_poll(smc->rtk);
 }
 
-/* A timed-out command still owns SRAM until its matching reply arrives. */
-static int apple_smc_saved_guard(struct apple_smc *smc)
+/* A pending reply can be drained at shutdown, a saved-state failure cannot. */
+static int apple_smc_saved_state(struct apple_smc *smc)
 {
-	if (!smc->saved_enabled) {
-		/*
-		 * Outside saved mode the sender records only abandoned waits.
-		 * Consume the late completion before reusing the buffer or ID.
-		 */
-		if (smc->saved_pending) {
-			/* IRQs may already be off at shutdown or during noirq. */
-			if ((smc->atomic_mode || smc->polled) &&
-			    !completion_done(&smc->cmd_done)) {
-				int ret = apple_smc_poll(smc);
-
-				if (ret < 0)
-					return ret;
-			}
-			if (!try_wait_for_completion(&smc->cmd_done))
-				return -EBUSY;
-			smc->saved_pending = false;
-		}
+	if (!smc->saved_enabled)
 		return 0;
-	}
 	if (READ_ONCE(smc->saved_fault))
 		return READ_ONCE(smc->saved_fault);
-	if (smc->saved_blocked || smp_load_acquire(&smc->saved_pending) || smc->saved_recovery)
+	if (smc->saved_blocked || smc->saved_recovery)
 		return -EBUSY;
 	if (smc->ap_notified)
 		return -EAGAIN;
+	return 0;
+}
+
+/* A timed-out command still owns SRAM until its matching reply arrives. */
+static int apple_smc_saved_guard(struct apple_smc *smc)
+{
+	int ret = apple_smc_saved_state(smc);
+
+	/* Pair with the saved reply handler releasing SRAM. */
+	if (ret || !smp_load_acquire(&smc->saved_pending))
+		return ret;
+	if (smc->saved_enabled)
+		return -EBUSY;
+
+	/* Outside saved mode only the sender consumes a late completion. */
+	if (smc->polled && !completion_done(&smc->cmd_done)) {
+		ret = apple_smc_poll(smc);
+		if (ret < 0)
+			return ret;
+	}
+	if (!try_wait_for_completion(&smc->cmd_done))
+		return -EBUSY;
+	smc->saved_pending = false;
 	return 0;
 }
 
@@ -235,7 +240,7 @@ static int apple_smc_cmd_locked(struct apple_smc *smc, u64 cmd, u64 arg,
 
 	if (smc->saved_enabled)
 		smp_store_release(&smc->saved_pending, true);
-	ret = apple_smc_send(smc, msg);
+	ret = apple_smc_send(smc, msg, false);
 	if (ret) {
 		if (smc->saved_enabled)
 			smp_store_release(&smc->saved_pending, false); /* definitely never posted */
@@ -422,32 +427,79 @@ int apple_smc_get_key_info(struct apple_smc *smc, smc_key key, struct apple_smc_
 }
 EXPORT_SYMBOL(apple_smc_get_key_info);
 
+static int apple_smc_shutdown_guard(struct apple_smc *smc)
+{
+	if (READ_ONCE(smc->boot_stage) != APPLE_SMC_INITIALIZED)
+		return -EIO;
+	if (smc->ap_notified)
+		return -EAGAIN;
+	return apple_smc_saved_state(smc);
+}
+
 int apple_smc_enter_atomic(struct apple_smc *smc)
 {
-	guard(mutex)(&smc->mutex);
-	int ret = apple_smc_command_guard(smc);
+	const u8 flag = 0;
+	int ret;
 
+	guard(mutex)(&smc->mutex);
+	if (smc->atomic_mode)
+		return -EIO;
+	ret = apple_smc_shutdown_guard(smc);
 	if (ret)
 		return ret;
 
 	/*
-	 * Disable notifications since this is called before shutdown and no
-	 * notification handler will be able to handle the notification
-	 * using atomic operations only. Also ignore any failure here
-	 * because we're about to shut down or reboot anyway.
-	 * We can't use apple_smc_write_flag here since that would try to lock
-	 * smc->mutex again.
+	 * Disabling notifications is optional. The ordinary guard skips NTAP
+	 * before the copy if a previous command still owns SRAM. In either
+	 * case pass the outstanding ID to the only remaining writer.
 	 */
-	const u8 flag = 0;
+	ret = apple_smc_rw_locked(smc, SMC_KEY(NTAP), &flag, sizeof(flag), NULL, 0);
+	if (ret < 0)
+		dev_err(smc->dev, "Cannot disable SMC notifications (%d)\n", ret);
 
-	apple_smc_rw_locked(smc, SMC_KEY(NTAP), &flag, sizeof(flag), NULL, 0);
-
-	/* Publish the last command's SRAM ownership to the atomic writer. */
+	/* Publish the last command and its SRAM ownership together. */
 	smp_store_release(&smc->atomic_mode, true);
-
 	return 0;
 }
 EXPORT_SYMBOL(apple_smc_enter_atomic);
+
+static bool apple_smc_reply_pending(struct apple_smc *smc)
+{
+	if (smc->atomic_pending)
+		return true;
+
+	/* Pair with the saved reply handler releasing SRAM. */
+	if (!smp_load_acquire(&smc->saved_pending))
+		return false;
+	return smc->saved_enabled || !completion_done(&smc->cmd_done);
+}
+
+/* The late reply may need polling once interrupts have been disabled. */
+static int apple_smc_atomic_drain(struct apple_smc *smc)
+{
+	int ret, poll_ret;
+
+	ret = apple_smc_shutdown_guard(smc);
+	if (ret)
+		return ret;
+	if (apple_smc_reply_pending(smc)) {
+		ret = read_poll_timeout_atomic(apple_smc_poll, poll_ret,
+					       poll_ret < 0 || !apple_smc_reply_pending(smc) ||
+					       apple_smc_shutdown_guard(smc),
+					       100, SMC_ATOMIC_TIMEOUT_MS * USEC_PER_MSEC,
+					       false, smc);
+		if (poll_ret < 0)
+			return poll_ret;
+		if (ret)
+			return -EBUSY;
+		ret = apple_smc_shutdown_guard(smc);
+		if (ret)
+			return ret;
+	}
+
+	/* Consume an ordinary completion only after ruling out a crash. */
+	return apple_smc_saved_guard(smc);
+}
 
 int apple_smc_write_atomic(struct apple_smc *smc, smc_key key, const void *buf, size_t size)
 {
@@ -463,30 +515,13 @@ int apple_smc_write_atomic(struct apple_smc *smc, smc_key key, const void *buf, 
 
 	if (size > SMC_MAX_SIZE || size == 0)
 		return -EINVAL;
-	/* Pair with the mutex-to-spinlock handoff in apple_smc_enter_atomic(). */
-	if (!smp_load_acquire(&smc->atomic_mode) ||
-	    READ_ONCE(smc->boot_stage) != APPLE_SMC_INITIALIZED)
+
+	/* Acquire command ownership from apple_smc_enter_atomic(). */
+	if (!smp_load_acquire(&smc->atomic_mode))
 		return -EIO;
-	ret = apple_smc_saved_guard(smc);
+	ret = apple_smc_atomic_drain(smc);
 	if (ret)
 		return ret;
-	/*
-	 * A poll timeout or a mismatched reply does not cancel the command or
-	 * release its SRAM. Its late reply does: take it if it has arrived.
-	 */
-	if (smc->atomic_pending) {
-		/* Wait for the earlier command's late reply instead of giving up. */
-		ret = read_poll_timeout_atomic(apple_rtkit_poll, poll_ret,
-					       poll_ret < 0 || !smc->atomic_pending,
-					       100, SMC_ATOMIC_TIMEOUT_MS * USEC_PER_MSEC,
-					       false, smc->rtk);
-		if (poll_ret < 0 || smc->atomic_pending) {
-			dev_err(smc->dev, "atomic: earlier command still pending (%d/%d)\n",
-				ret, poll_ret);
-			return -EBUSY;
-		}
-		dev_warn(smc->dev, "atomic: earlier command's reply arrived late\n");
-	}
 
 	memcpy_toio(smc->shmem.iomem, buf, size);
 	smc->msg_id = (smc->msg_id + 1) & 0xf;
@@ -496,7 +531,7 @@ int apple_smc_write_atomic(struct apple_smc *smc, smc_key key, const void *buf, 
 	       FIELD_PREP(SMC_DATA, key));
 	smc->atomic_pending = true;
 
-	ret = apple_rtkit_send_message(smc->rtk, SMC_ENDPOINT, msg, NULL, true);
+	ret = apple_smc_send(smc, msg, true);
 	if (ret < 0) {
 		/* Never sent, so no reply will release the buffer. */
 		smc->atomic_pending = false;
@@ -505,10 +540,10 @@ int apple_smc_write_atomic(struct apple_smc *smc, smc_key key, const void *buf, 
 	}
 
 	t0 = ktime_get();
-	ret = read_poll_timeout_atomic(apple_rtkit_poll, poll_ret,
+	ret = read_poll_timeout_atomic(apple_smc_poll, poll_ret,
 				       poll_ret < 0 || !smc->atomic_pending,
 				       100, SMC_ATOMIC_TIMEOUT_MS * USEC_PER_MSEC,
-				       false, smc->rtk);
+				       false, smc);
 	us = ktime_us_delta(ktime_get(), t0);
 	if (us > 100 * USEC_PER_MSEC || ret < 0 || smc->atomic_pending)
 		dev_warn(smc->dev, "atomic: key %p4ch reply after %lld us (ret %d)\n",
@@ -834,7 +869,7 @@ static int apple_smc_start(struct apple_smc *smc)
 	if (ret)
 		return dev_err_probe(smc->dev, ret, "Failed to start SMC endpoint");
 
-	ret = apple_smc_send(smc, FIELD_PREP(SMC_MSG, SMC_MSG_INITIALIZE));
+	ret = apple_smc_send(smc, FIELD_PREP(SMC_MSG, SMC_MSG_INITIALIZE), false);
 	if (ret)
 		return dev_err_probe(smc->dev, ret, "Failed to send init message");
 
@@ -2608,7 +2643,7 @@ MODULE_DESCRIPTION("Apple SMC driver");
 #if IS_ENABLED(CONFIG_MFD_MACSMC_KUNIT_TEST)
 #include "macsmc-test.c"
 
-static int macsmc_transport_send(struct apple_smc *smc, u64 msg)
+static int macsmc_transport_send(struct apple_smc *smc, u64 msg, bool atomic)
 {
 	struct macsmc_test_context *ctx = container_of(smc, struct macsmc_test_context, smc);
 
@@ -2773,6 +2808,111 @@ static void macsmc_transport_noirq(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, smc->polled);
 }
 
+static int macsmc_shutdown_send(struct apple_smc *smc, u64 msg, bool atomic)
+{
+	struct macsmc_test_context *ctx = container_of(smc, struct macsmc_test_context, smc);
+
+	ctx->calls++;
+	ctx->last_write_key = FIELD_GET(SMC_DATA, msg);
+	if (atomic)
+		apple_smc_rtkit_recv_early(smc, SMC_ENDPOINT, msg & SMC_ID);
+	return 0;
+}
+
+static int macsmc_shutdown_poll(struct apple_smc *smc)
+{
+	struct macsmc_test_context *ctx = container_of(smc, struct macsmc_test_context, smc);
+
+	/* Empty poll, then a stale ID, then the matching reply. */
+	ctx->seen_count++;
+	if (ctx->seen_count == 2)
+		apple_smc_rtkit_recv_early(smc, SMC_ENDPOINT, 0);
+	if (ctx->seen_count == 3)
+		apple_smc_rtkit_recv_early(smc, SMC_ENDPOINT, FIELD_PREP(SMC_ID, 1));
+	return 0;
+}
+
+static void macsmc_transport_late_warning(struct kunit *test)
+{
+	struct macsmc_test_context *ctx = test->priv;
+	struct apple_smc *smc = &ctx->smc;
+
+	kunit_activate_static_stub(test, apple_smc_send, macsmc_shutdown_send);
+	kunit_activate_static_stub(test, apple_smc_poll, macsmc_shutdown_poll);
+	KUNIT_ASSERT_EQ(test, apple_smc_write_u32(smc, SMC_KEY(MBSE), SMC_KEY(offw)),
+			-ETIMEDOUT);
+	KUNIT_ASSERT_EQ(test, apple_smc_enter_atomic(smc), 0);
+	KUNIT_EXPECT_EQ(test, ctx->calls, 1U);
+	KUNIT_EXPECT_EQ(test, get_unaligned((u32 *)ctx->shmem), SMC_KEY(offw));
+	apple_smc_rtkit_recv_early(smc, SMC_ENDPOINT, FIELD_PREP(SMC_ID, 1));
+	KUNIT_EXPECT_EQ(test, apple_smc_write_u32_atomic(smc, SMC_KEY(MBSE), SMC_KEY(off1)), 0);
+	KUNIT_EXPECT_EQ(test, ctx->calls, 2U);
+	KUNIT_EXPECT_EQ(test, get_unaligned((u32 *)ctx->shmem), SMC_KEY(off1));
+}
+
+static void macsmc_transport_late_ntap(struct kunit *test)
+{
+	struct macsmc_test_context *ctx = test->priv;
+	struct apple_smc *smc = &ctx->smc;
+
+	kunit_activate_static_stub(test, apple_smc_send, macsmc_shutdown_send);
+	kunit_activate_static_stub(test, apple_smc_poll, macsmc_shutdown_poll);
+	KUNIT_ASSERT_EQ(test, apple_smc_enter_atomic(smc), 0);
+	KUNIT_ASSERT_TRUE(test, smc->saved_pending);
+	KUNIT_EXPECT_EQ(test, ctx->last_write_key, SMC_KEY(NTAP));
+	KUNIT_EXPECT_EQ(test, apple_smc_write_u32_atomic(smc, SMC_KEY(MBSE), SMC_KEY(phra)), 0);
+	KUNIT_EXPECT_GE(test, ctx->seen_count, 3U);
+	KUNIT_EXPECT_EQ(test, ctx->calls, 2U);
+	KUNIT_EXPECT_EQ(test, ctx->last_write_key, SMC_KEY(MBSE));
+}
+
+static void macsmc_transport_saved_shutdown(struct kunit *test)
+{
+	struct macsmc_test_context *ctx = test->priv;
+	struct apple_smc *smc = &ctx->smc;
+
+	smc->saved_enabled = true;
+	smc->saved_pending = true;
+	smc->msg_id = 1;
+	smc->saved_blocked = true;
+	KUNIT_EXPECT_EQ(test, apple_smc_enter_atomic(smc), -EBUSY);
+	smc->saved_blocked = false;
+	smc->saved_recovery = true;
+	KUNIT_EXPECT_EQ(test, apple_smc_enter_atomic(smc), -EBUSY);
+	smc->saved_recovery = false;
+	smc->ap_notified = true;
+	KUNIT_EXPECT_EQ(test, apple_smc_enter_atomic(smc), -EAGAIN);
+	smc->ap_notified = false;
+	KUNIT_ASSERT_EQ(test, apple_smc_enter_atomic(smc), 0);
+	kunit_activate_static_stub(test, apple_smc_poll, macsmc_shutdown_poll);
+	KUNIT_EXPECT_EQ(test, apple_smc_write_u32_atomic(smc, SMC_KEY(MBSE), SMC_KEY(phra)),
+			-EPROTO);
+	KUNIT_EXPECT_TRUE(test, smc->saved_pending);
+	KUNIT_EXPECT_EQ(test, ctx->calls, 0U);
+}
+
+static void macsmc_transport_missing_reply(struct kunit *test)
+{
+	struct macsmc_test_context *ctx = test->priv;
+	struct apple_smc *smc = &ctx->smc;
+
+	kunit_activate_static_stub(test, apple_smc_send, macsmc_shutdown_send);
+	kunit_activate_static_stub(test, apple_smc_poll, macsmc_shutdown_poll);
+	ctx->shmem[0] = 0xaa;
+	smc->msg_id = 2;
+	smc->saved_pending = true;
+	KUNIT_ASSERT_EQ(test, apple_smc_enter_atomic(smc), 0);
+	KUNIT_EXPECT_EQ(test, apple_smc_write_u32_atomic(smc, SMC_KEY(MBSE), SMC_KEY(off1)),
+			-EBUSY);
+	KUNIT_EXPECT_EQ(test, ctx->calls, 0U);
+	KUNIT_EXPECT_EQ(test, ctx->shmem[0], 0xaa);
+	KUNIT_EXPECT_EQ(test, smc->msg_id, 2U);
+	KUNIT_EXPECT_TRUE(test, smc->saved_pending);
+	apple_smc_rtkit_recv_early(smc, SMC_ENDPOINT, FIELD_PREP(SMC_ID, 2));
+	KUNIT_EXPECT_EQ(test, apple_smc_write_u32_atomic(smc, SMC_KEY(MBSE), SMC_KEY(off1)), 0);
+	KUNIT_EXPECT_EQ(test, ctx->calls, 1U);
+}
+
 static struct kunit_case macsmc_transport_cases[] = {
 	KUNIT_CASE(macsmc_transport_early_init),
 	KUNIT_CASE(macsmc_transport_noirq),
@@ -2781,6 +2921,10 @@ static struct kunit_case macsmc_transport_cases[] = {
 	KUNIT_CASE(macsmc_transport_timeout),
 	KUNIT_CASE(macsmc_transport_poll_failure),
 	KUNIT_CASE(macsmc_transport_crash),
+	KUNIT_CASE(macsmc_transport_late_warning),
+	KUNIT_CASE(macsmc_transport_late_ntap),
+	KUNIT_CASE(macsmc_transport_saved_shutdown),
+	KUNIT_CASE_SLOW(macsmc_transport_missing_reply),
 	{}
 };
 

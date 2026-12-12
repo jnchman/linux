@@ -1407,6 +1407,9 @@ struct cs42l84_dcid_test_priv {
 	unsigned int done_polls_seen;
 	bool done_never_ready;
 	bool unplug_on_trigger;
+	unsigned int sense_reads;
+	unsigned int fail_sense_at;
+	unsigned int fail_sense_count;
 	unsigned int fail_read_reg;
 	unsigned int fail_write_reg;
 	bool fail_write_once;
@@ -1424,6 +1427,12 @@ static int cs42l84_dcid_test_reg_read(void *context, unsigned int reg,
 	if (reg >= CS42L84_TEST_NUM_REGS)
 		return -EINVAL;
 
+	if (reg == CS42L84_TSRS_PLUG_STATUS &&
+	    ++priv->sense_reads >= priv->fail_sense_at && priv->fail_sense_count) {
+		priv->fail_sense_count--;
+		return -EIO;
+	}
+
 	if (priv->fail_read_reg && reg == priv->fail_read_reg) {
 		/* A failed read supplies no valid status. */
 		*val = 0;
@@ -1434,6 +1443,7 @@ static int cs42l84_dcid_test_reg_read(void *context, unsigned int reg,
 		priv->status1_reads++;
 		priv->status1_read_at_write = priv->num_writes;
 		*val = priv->regs[reg];
+		priv->regs[reg] = 0;
 		return 0;
 	}
 
@@ -1834,7 +1844,7 @@ static void cs42l84_test_detect_hs_unplug_during_dcid(struct kunit *test)
 		priv->num_writes = 0;
 
 		mutex_lock(&priv->cs42l84.irq_lock);
-		cs42l84_detect_hs(&priv->cs42l84);
+		cs42l84_detect_hs(&priv->cs42l84, false);
 		mutex_unlock(&priv->cs42l84.irq_lock);
 
 		KUNIT_EXPECT_EQ(test, priv->cs42l84.hs_type, 0);
@@ -2078,25 +2088,142 @@ static void cs42l84_test_resume_tip_sense_paths(struct kunit *test)
 			CS42L84_RS_PLUG | CS42L84_RS_UNPLUG);
 }
 
-static void cs42l84_test_probe_tip_headset(struct kunit *test)
+/* Initial sense and ring polling succeed before the post-DCID sample. */
+static void cs42l84_test_tip_headset(struct kunit *test, bool irq, unsigned int fail_at)
 {
 	struct cs42l84_dcid_test_priv *priv = test->priv;
 	struct cs42l84_private *codec = &priv->cs42l84;
 
 	priv->regs[CS42L84_TSRS_PLUG_STATUS] = CS42L84_TSRS_PLUG_VAL_MASK;
 	priv->regs[CS42L84_HS_DET_STATUS2] = CS42L84_HS_DET_LOAD;
+	priv->fail_sense_at = fail_at;
+	priv->fail_sense_count = fail_at ? 1 : 0;
 
-	scoped_guard(mutex, &codec->irq_lock) {
+	if (irq) {
+		priv->regs[CS42L84_TSRS_PLUG_INT_STATUS] = CS42L84_TS_PLUG;
+		KUNIT_EXPECT_EQ(test, cs42l84_irq_thread(0, codec), IRQ_HANDLED);
+	} else {
+		guard(mutex)(&codec->irq_lock);
 		KUNIT_EXPECT_EQ(test, cs42l84_start_plug_detect(codec), 0);
-		KUNIT_EXPECT_EQ(test, codec->tip_state, CS42L84_PLUG);
-		KUNIT_EXPECT_EQ(test, codec->hs_type, SND_JACK_HEADSET);
-		KUNIT_EXPECT_TRUE(test, codec->remote_active);
-		KUNIT_EXPECT_EQ(test, codec->dcid.status, CS42L84_DCID_OK);
-		KUNIT_EXPECT_EQ(test, priv->trigger_count, 1U);
-		KUNIT_EXPECT_EQ(test, priv->regs[CS42L84_TSRS_PLUG_INT_MASK], 0xf0);
-		cs42l84_remote_stop(codec);
 	}
+
+	guard(mutex)(&codec->irq_lock);
+	KUNIT_EXPECT_EQ(test, priv->fail_sense_count, 0U);
+	KUNIT_EXPECT_EQ(test, priv->sense_reads, 3U + irq + (fail_at == 3));
+	KUNIT_EXPECT_EQ(test, priv->regs[CS42L84_TSRS_PLUG_INT_STATUS], 0);
+	KUNIT_EXPECT_FALSE(test, codec->sleep_reset);
+	KUNIT_EXPECT_EQ(test, codec->tip_state, CS42L84_PLUG);
+	KUNIT_EXPECT_EQ(test, codec->hs_type, SND_JACK_HEADSET);
+	KUNIT_EXPECT_TRUE(test, codec->remote_active);
+	KUNIT_EXPECT_EQ(test, codec->dcid.status, CS42L84_DCID_OK);
+	KUNIT_EXPECT_GT(test, codec->dcid.r_headphone_ohms, 0U);
+	KUNIT_EXPECT_EQ(test, FIELD_GET(CS42L84_MISC_DET_CTL_HSBIAS_CTL,
+					priv->regs[CS42L84_MISC_DET_CTL]), 3U);
+	KUNIT_EXPECT_EQ(test, priv->trigger_count, 1U);
+	KUNIT_EXPECT_EQ(test, priv->regs[CS42L84_TSRS_PLUG_INT_MASK], 0xf0);
+}
+
+static void cs42l84_dcid_test_exit(struct kunit *test)
+{
+	struct cs42l84_dcid_test_priv *priv = test->priv;
+	struct cs42l84_private *codec = &priv->cs42l84;
+
+	scoped_guard(mutex, &codec->irq_lock)
+		cs42l84_remote_stop(codec);
 	cancel_delayed_work_sync(&codec->remote_poll_work);
+}
+
+static void cs42l84_test_probe_tip_headset(struct kunit *test)
+{
+	cs42l84_test_tip_headset(test, false, 0);
+}
+
+static void cs42l84_test_probe_post_dcid_retry(struct kunit *test)
+{
+	cs42l84_test_tip_headset(test, false, 3);
+}
+
+static void cs42l84_test_resume_post_dcid_retry(struct kunit *test)
+{
+	struct cs42l84_dcid_test_priv *priv = test->priv;
+
+	priv->cs42l84.sleep_reset = true;
+	priv->cs42l84.hs_type = SND_JACK_HEADSET;
+	cs42l84_test_tip_headset(test, false, 3);
+}
+
+static void cs42l84_test_irq_post_dcid_retry(struct kunit *test)
+{
+	cs42l84_test_tip_headset(test, true, 3);
+}
+
+static void cs42l84_test_irq_final_read_error(struct kunit *test)
+{
+	cs42l84_test_tip_headset(test, true, 4);
+}
+
+static void cs42l84_test_post_dcid_unplug_on_retry(struct kunit *test)
+{
+	struct cs42l84_dcid_test_priv *priv = test->priv;
+	struct cs42l84_private *codec = &priv->cs42l84;
+
+	priv->regs[CS42L84_TSRS_PLUG_STATUS] = CS42L84_TSRS_PLUG_VAL_MASK;
+	priv->regs[CS42L84_HS_DET_STATUS2] = CS42L84_HS_DET_LOAD;
+	priv->unplug_on_trigger = true;
+	priv->fail_sense_at = 3;
+	priv->fail_sense_count = 1;
+
+	guard(mutex)(&codec->irq_lock);
+	KUNIT_EXPECT_EQ(test, cs42l84_start_plug_detect(codec), 0);
+	KUNIT_EXPECT_EQ(test, priv->sense_reads, 4U);
+	KUNIT_EXPECT_EQ(test, codec->tip_state, CS42L84_UNPLUG);
+	KUNIT_EXPECT_EQ(test, codec->ring_state, CS42L84_UNPLUG);
+	KUNIT_EXPECT_EQ(test, codec->hs_type, 0);
+	KUNIT_EXPECT_FALSE(test, codec->remote_active);
+	KUNIT_EXPECT_EQ(test, codec->dcid.status, CS42L84_DCID_UNPLUGGED);
+	KUNIT_EXPECT_EQ(test, priv->regs[CS42L84_TSRS_PLUG_INT_MASK], 0xf3);
+	KUNIT_EXPECT_EQ(test, priv->regs[CS42L84_HS_SWITCH_CTL], CS42L84_HS_SWITCH_GND_BOTH);
+}
+
+static void cs42l84_test_start_post_dcid_error(struct kunit *test, bool resuming)
+{
+	struct cs42l84_dcid_test_priv *priv = test->priv;
+	struct cs42l84_private *codec = &priv->cs42l84;
+
+	codec->sleep_reset = resuming;
+	codec->hs_type = resuming ? SND_JACK_HEADSET : 0;
+	priv->regs[CS42L84_TSRS_PLUG_STATUS] = CS42L84_TSRS_PLUG_VAL_MASK;
+	priv->fail_sense_at = 3;
+	priv->fail_sense_count = 2;
+
+	guard(mutex)(&codec->irq_lock);
+	KUNIT_EXPECT_EQ(test, cs42l84_start_plug_detect(codec), -EIO);
+	KUNIT_EXPECT_EQ(test, priv->sense_reads, 4U);
+	KUNIT_EXPECT_EQ(test, codec->sleep_reset, resuming);
+	KUNIT_EXPECT_EQ(test, codec->hs_type, resuming ? SND_JACK_HEADSET : 0);
+	KUNIT_EXPECT_FALSE(test, codec->remote_active);
+	KUNIT_EXPECT_EQ(test, priv->trigger_count, 1U);
+}
+
+static void cs42l84_test_probe_post_dcid_error(struct kunit *test)
+{
+	cs42l84_test_start_post_dcid_error(test, false);
+}
+
+static void cs42l84_test_resume_post_dcid_error(struct kunit *test)
+{
+	cs42l84_test_start_post_dcid_error(test, true);
+}
+
+static void cs42l84_test_remote_sense_error(struct kunit *test)
+{
+	struct cs42l84_dcid_test_priv *priv = test->priv;
+
+	priv->regs[CS42L84_TSRS_PLUG_STATUS] = CS42L84_TSRS_PLUG_VAL_MASK;
+	priv->fail_sense_at = 1;
+	priv->fail_sense_count = 1;
+	KUNIT_EXPECT_FALSE(test, cs42l84_sense_plugged(&priv->cs42l84));
+	KUNIT_EXPECT_EQ(test, priv->sense_reads, 1U);
 }
 
 static void cs42l84_test_irq_unplug_during_ring_check(struct kunit *test)
@@ -2176,6 +2303,14 @@ static void cs42l84_test_resume_sense_read_error(struct kunit *test)
 
 static struct kunit_case cs42l84_dcid_test_cases[] = {
 	KUNIT_CASE(cs42l84_test_probe_tip_headset),
+	KUNIT_CASE(cs42l84_test_probe_post_dcid_retry),
+	KUNIT_CASE(cs42l84_test_resume_post_dcid_retry),
+	KUNIT_CASE(cs42l84_test_irq_post_dcid_retry),
+	KUNIT_CASE(cs42l84_test_irq_final_read_error),
+	KUNIT_CASE(cs42l84_test_post_dcid_unplug_on_retry),
+	KUNIT_CASE(cs42l84_test_probe_post_dcid_error),
+	KUNIT_CASE(cs42l84_test_resume_post_dcid_error),
+	KUNIT_CASE(cs42l84_test_remote_sense_error),
 	KUNIT_CASE(cs42l84_test_resume_sense_read_error),
 	KUNIT_CASE(cs42l84_test_irq_unplug_during_ring_check),
 	KUNIT_CASE(cs42l84_test_irq_sense_read_error),
@@ -2200,6 +2335,7 @@ static struct kunit_case cs42l84_dcid_test_cases[] = {
 static struct kunit_suite cs42l84_dcid_test_suite = {
 	.name = "snd-soc-cs42l84-dcid-test",
 	.init = cs42l84_dcid_test_init,
+	.exit = cs42l84_dcid_test_exit,
 	.test_cases = cs42l84_dcid_test_cases,
 };
 
@@ -2357,7 +2493,7 @@ static void cs42l84_test_detect_hs(struct kunit *test)
 	priv->mic_pin = param->mic_pin;
 
 	mutex_lock(&cs42l84->irq_lock);
-	cs42l84_detect_hs(cs42l84);
+	cs42l84_detect_hs(cs42l84, false);
 	mutex_unlock(&cs42l84->irq_lock);
 
 	KUNIT_EXPECT_EQ(test, cs42l84->hs_type, param->hs_type);

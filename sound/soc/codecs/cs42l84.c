@@ -1128,22 +1128,21 @@ static struct snd_soc_dai_driver cs42l84_dai = {
  * only if the plug sense still reads plugged then; a removal in between
  * stops the remote (cs42l84_remote_stop()) and drops it.
  */
+static bool cs42l84_plugged(struct cs42l84_private *cs42l84, unsigned int status)
+{
+	if (cs42l84->ring_detect)
+		return FIELD_GET(CS42L84_RS_PLUG | CS42L84_RS_UNPLUG, status) == CS42L84_PLUG;
+
+	return FIELD_GET(CS42L84_TS_PLUG | CS42L84_TS_UNPLUG, status) == CS42L84_PLUG;
+}
+
 static bool cs42l84_sense_plugged(struct cs42l84_private *cs42l84)
 {
 	unsigned int reg;
-	u8 state;
 
-	if (regmap_read(cs42l84->regmap, CS42L84_TSRS_PLUG_STATUS, &reg))
-		return false;
-
-	if (cs42l84->ring_detect)
-		state = (reg & (CS42L84_RS_PLUG | CS42L84_RS_UNPLUG)) >>
-			CS42L84_RS_PLUG_SHIFT;
-	else
-		state = (reg & (CS42L84_TS_PLUG | CS42L84_TS_UNPLUG)) >>
-			CS42L84_TS_PLUG_SHIFT;
-
-	return state == CS42L84_PLUG;
+	/* Only a valid sample can qualify a remote button press. */
+	return !regmap_read(cs42l84->regmap, CS42L84_TSRS_PLUG_STATUS, &reg) &&
+	       cs42l84_plugged(cs42l84, reg);
 }
 
 static const int cs42l84_remote_buttons[] = {
@@ -1694,7 +1693,20 @@ static unsigned int cs42l84_detect_mic(struct cs42l84_private *cs42l84,
 	return reg & 0b11;
 }
 
-static void cs42l84_detect_hs(struct cs42l84_private *cs42l84)
+/* Sticky edges may already be gone. Retry a failed live sample once. */
+static int cs42l84_read_plug_reg(struct cs42l84_private *cs42l84, unsigned int reg,
+				 unsigned int *value)
+{
+	int ret;
+
+	ret = regmap_read(cs42l84->regmap, reg, value);
+	if (ret)
+		ret = regmap_read(cs42l84->regmap, reg, value);
+
+	return ret;
+}
+
+static int cs42l84_detect_hs(struct cs42l84_private *cs42l84, bool startup)
 {
 	static const unsigned int legs[] = {
 		CS42L84_HS_SWITCH_GND_HS3,
@@ -1702,7 +1714,8 @@ static void cs42l84_detect_hs(struct cs42l84_private *cs42l84)
 	};
 	unsigned int status = CS42L84_HS_DET_OPEN;
 	unsigned int sw = CS42L84_HS_SWITCH_GND_BOTH;
-	int i;
+	unsigned int reg;
+	int i, ret;
 
 	cs42l84_remote_stop(cs42l84);
 
@@ -1745,7 +1758,6 @@ static void cs42l84_detect_hs(struct cs42l84_private *cs42l84)
 	if (status == CS42L84_HS_DET_LOAD) {
 		dev_dbg(cs42l84->dev, "Detected mic, ground on HS%d\n",
 			sw == CS42L84_HS_SWITCH_GND_HS3 ? 3 : 4);
-		cs42l84->hs_type = SND_JACK_HEADSET;
 	} else {
 		/* Power down HSBIAS */
 		regmap_update_bits(cs42l84->regmap,
@@ -1754,7 +1766,6 @@ static void cs42l84_detect_hs(struct cs42l84_private *cs42l84)
 			FIELD_PREP(CS42L84_MISC_DET_CTL_HSBIAS_CTL, 1)); /* 0.0 V */
 		/* No microphone: ground both pins, whichever is the return */
 		regmap_write(cs42l84->regmap, CS42L84_HS_SWITCH_CTL, sw);
-		cs42l84->hs_type = SND_JACK_HEADPHONE;
 		dev_dbg(cs42l84->dev, "Detected bare headphone (no mic)\n");
 	}
 
@@ -1769,19 +1780,27 @@ static void cs42l84_detect_hs(struct cs42l84_private *cs42l84)
 	 * Plug IRQs were masked during DCID; re-check live plug sense so an
 	 * unplug during detection never leaves the jack stuck reported as in.
 	 */
-	if (!cs42l84_sense_plugged(cs42l84)) {
+	ret = cs42l84_read_plug_reg(cs42l84, CS42L84_TSRS_PLUG_STATUS, &reg);
+	if (ret && startup)
+		return ret;
+
+	/* On IRQ read failure, keep the insertion that triggered detection. */
+	if (!ret && !cs42l84_plugged(cs42l84, reg)) {
 		dev_dbg(cs42l84->dev, "Unplugged during detection, reverting\n");
 		cs42l84->tip_state = CS42L84_UNPLUG;
 		cs42l84->ring_state = CS42L84_UNPLUG;
 		cs42l84->hs_type = 0;
 		cs42l84_revert_hs(cs42l84);
 		snd_soc_jack_report(cs42l84->jack, 0, SND_JACK_HEADSET);
-		return;
+		return 0;
 	}
 
+	cs42l84->hs_type = status == CS42L84_HS_DET_LOAD ? SND_JACK_HEADSET : SND_JACK_HEADPHONE;
 	snd_soc_jack_report(cs42l84->jack, cs42l84->hs_type, SND_JACK_HEADSET);
 	if (cs42l84->hs_type == SND_JACK_HEADSET)
 		cs42l84_remote_start(cs42l84);
+
+	return 0;
 }
 
 static void cs42l84_revert_hs(struct cs42l84_private *cs42l84)
@@ -1856,7 +1875,7 @@ static irqreturn_t cs42l84_irq_thread(int irq, void *data)
 		case CS42L84_PLUG:
 			dev_dbg(cs42l84->dev, "Plug event (ring sense)\n");
 			cs42l84->tip_state = CS42L84_PLUG;
-			cs42l84_detect_hs(cs42l84);
+			cs42l84_detect_hs(cs42l84, false);
 			break;
 		case CS42L84_UNPLUG:
 			dev_dbg(cs42l84->dev, "Unplug event (ring sense)\n");
@@ -1895,7 +1914,7 @@ static irqreturn_t cs42l84_irq_thread(int irq, void *data)
 			case CS42L84_PLUG:
 				dev_dbg(cs42l84->dev, "Plug event\n");
 
-				cs42l84_detect_hs(cs42l84);
+				cs42l84_detect_hs(cs42l84, false);
 
 				/*
 				 * Check the tip sense status again, and possibly invalidate
@@ -1946,7 +1965,7 @@ static irqreturn_t cs42l84_irq_thread(int irq, void *data)
 		if (current_ring_state != cs42l84->ring_state) {
 			cs42l84->ring_state = current_ring_state;
 			if (current_ring_state == CS42L84_PLUG) {
-				cs42l84_detect_hs(cs42l84);
+				cs42l84_detect_hs(cs42l84, false);
 				cs42l84_set_tip_masks(cs42l84);
 			}
 		}
@@ -2043,7 +2062,11 @@ static int cs42l84_start_plug_detect(struct cs42l84_private *cs42l84)
 	/* DCID needs the codec awake. A seated plug may raise no further IRQ. */
 	cs42l84->sleep_reset = false;
 	if (cs42l84->tip_state == CS42L84_PLUG) {
-		cs42l84_detect_hs(cs42l84);
+		ret = cs42l84_detect_hs(cs42l84, true);
+		if (ret) {
+			cs42l84->sleep_reset = resuming;
+			return ret;
+		}
 	} else if (resuming) {
 		/* The cache may hold a headset's bias from before suspend. */
 		cs42l84_revert_hs(cs42l84);

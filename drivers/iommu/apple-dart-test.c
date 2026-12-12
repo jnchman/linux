@@ -92,6 +92,76 @@ static void apple_dart_test_iommu_specifiers(struct kunit *test)
 	}
 }
 
+/* The J516C SEP uses SID 0 with no offset and a 16 KiB granule. */
+static void apple_dart_test_j516c_sep_window(struct kunit *test)
+{
+	const u64 base = 0x10000004000, size = 0x3ff00000;
+	const u64 end = 0x1003ff04000;
+	const struct {
+		u64 start, len;
+		int ret;
+	} extents[] = {
+		{ base, SZ_16K, 0 },
+		{ end - SZ_16K, SZ_16K, 0 },
+		{ end, SZ_16K, -EINVAL },
+		{ end - SZ_16K, SZ_16K + 1, -EINVAL },
+		{ base - SZ_16K, SZ_16K, -EINVAL },
+		{ U64_MAX - SZ_16K + 1, 2 * SZ_16K, -EINVAL },
+	};
+	struct of_phandle_args args = { .args_count = 1 };
+	__be64 value[2];
+	struct property property = {
+		.name = "apple,dma-range",
+		.length = sizeof(value),
+		.value = value,
+	};
+	struct device_node node = { .properties = &property };
+	struct apple_dart *dart;
+	dma_addr_t min, max;
+	struct device *dev;
+	u64 last;
+	int i, ret;
+
+	dev = kunit_device_register(test, "apple-dart-j516c-sep");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	dart = kunit_kzalloc(test, sizeof(*dart), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, dart);
+	dart->ias = 42;
+	dart->pgsize = SZ_16K;
+	KUNIT_ASSERT_EQ(test, apple_dart_dma_window(base, size, &last), 0);
+	KUNIT_ASSERT_EQ(test, last, 0x1003ff03fffULL);
+	KUNIT_ASSERT_TRUE(test, apple_dart_dma_window_aligned(base, last, dart->pgsize));
+	dart->dma_min = base;
+	dart->dma_max = last;
+
+	dev->of_node = &node;
+	for (i = 0; i < ARRAY_SIZE(extents); i++) {
+		value[0] = cpu_to_be64(extents[i].start);
+		value[1] = cpu_to_be64(extents[i].len);
+		ret = apple_dart_parse_dma_window(dev, dart, &args, &min, &max);
+		KUNIT_EXPECT_EQ_MSG(test, ret, extents[i].ret, "extent %d", i);
+		if (!ret) {
+			KUNIT_EXPECT_EQ(test, min, extents[i].start);
+			KUNIT_EXPECT_EQ(test, max, extents[i].start + extents[i].len - 1);
+		}
+	}
+
+	/*
+	 * A consumer window is intersected with its provider. An aligned
+	 * two-page request straddling the end can only map its first page.
+	 */
+	value[0] = cpu_to_be64(end - SZ_16K);
+	value[1] = cpu_to_be64(2 * SZ_16K);
+	ret = apple_dart_parse_dma_window(dev, dart, &args, &min, &max);
+	KUNIT_EXPECT_EQ(test, ret, 0);
+	if (!ret) {
+		KUNIT_EXPECT_EQ(test, min, end - SZ_16K);
+		KUNIT_EXPECT_EQ(test, max, last);
+		KUNIT_EXPECT_LT(test, max, end);
+	}
+	dev->of_node = NULL;
+}
+
 static void apple_dart_test_consumer_window(struct kunit *test)
 {
 	__be32 value[] = { cpu_to_be32(0x100), 0, cpu_to_be32(0x10), 0 };
@@ -2962,6 +3032,7 @@ static struct kunit_case apple_dart_test_cases[] = {
 	KUNIT_CASE(apple_dart_test_strict_engines),
 	KUNIT_CASE(apple_dart_test_topology),
 	KUNIT_CASE(apple_dart_test_iommu_specifiers),
+	KUNIT_CASE(apple_dart_test_j516c_sep_window),
 	KUNIT_CASE(apple_dart_test_consumer_window),
 	KUNIT_CASE(apple_dart_test_t8122_consumer_window),
 	KUNIT_CASE(apple_dart_test_disjoint_consumer_window),

@@ -1863,7 +1863,7 @@ static irqreturn_t cs42l84_irq_thread(int irq, void *data)
 		 * asserted for good.
 		 */
 		regmap_read(cs42l84->regmap, CS42L84_REMOTE_BUTTON_STATUS1, &reg);
-		if (regmap_read(cs42l84->regmap, CS42L84_TSRS_PLUG_STATUS, &reg))
+		if (cs42l84_read_plug_reg(cs42l84, CS42L84_TSRS_PLUG_STATUS, &reg))
 			return IRQ_HANDLED;
 		current_ring_state = (((char)reg) &
 		      (CS42L84_RS_PLUG | CS42L84_RS_UNPLUG)) >>
@@ -1897,11 +1897,11 @@ static irqreturn_t cs42l84_irq_thread(int irq, void *data)
 	 * sense debounce time.
 	 */
 
-	if (regmap_read(cs42l84->regmap, CS42L84_TSRS_PLUG_INT_MASK, &mask))
+	if (cs42l84_read_plug_reg(cs42l84, CS42L84_TSRS_PLUG_INT_MASK, &mask))
 		return IRQ_HANDLED;
 
 	if (~mask & CS42L84_TSRS_PLUG_VAL_MASK) {
-		if (regmap_read(cs42l84->regmap, CS42L84_TSRS_PLUG_STATUS, &reg))
+		if (cs42l84_read_plug_reg(cs42l84, CS42L84_TSRS_PLUG_STATUS, &reg))
 			return IRQ_HANDLED;
 
 		current_tip_state = (((char) reg) &

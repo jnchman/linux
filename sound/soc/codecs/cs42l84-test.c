@@ -1411,6 +1411,7 @@ struct cs42l84_dcid_test_priv {
 	unsigned int fail_sense_at;
 	unsigned int fail_sense_count;
 	unsigned int fail_read_reg;
+	bool fail_read_once;
 	unsigned int fail_write_reg;
 	bool fail_write_once;
 	bool fail_write_fired;
@@ -1434,6 +1435,8 @@ static int cs42l84_dcid_test_reg_read(void *context, unsigned int reg,
 	}
 
 	if (priv->fail_read_reg && reg == priv->fail_read_reg) {
+		if (priv->fail_read_once)
+			priv->fail_read_reg = 0;
 		/* A failed read supplies no valid status. */
 		*val = 0;
 		return -EIO;
@@ -2247,6 +2250,38 @@ static void cs42l84_test_irq_unplug_during_ring_check(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, priv->regs[CS42L84_TSRS_PLUG_INT_MASK], 0xf3);
 }
 
+static void cs42l84_test_irq_unplug_retry(struct kunit *test)
+{
+	struct cs42l84_dcid_test_priv *priv = test->priv;
+	struct cs42l84_private *codec = &priv->cs42l84;
+	static const unsigned int regs[] = {
+		CS42L84_TSRS_PLUG_INT_MASK,
+		CS42L84_TSRS_PLUG_STATUS,
+	};
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(regs); i++) {
+		codec->tip_state = CS42L84_PLUG;
+		codec->ring_state = CS42L84_PLUG;
+		codec->hs_type = SND_JACK_HEADSET;
+		codec->remote_active = true;
+		priv->regs[CS42L84_TSRS_PLUG_INT_MASK] = 0xf0;
+		priv->regs[CS42L84_TSRS_PLUG_INT_STATUS] = CS42L84_TS_UNPLUG;
+		priv->regs[CS42L84_TSRS_PLUG_STATUS] = 0;
+		priv->fail_read_reg = regs[i];
+		priv->fail_read_once = true;
+
+		KUNIT_EXPECT_EQ(test, cs42l84_irq_thread(0, codec), IRQ_HANDLED);
+		KUNIT_EXPECT_EQ(test, priv->fail_read_reg, 0U);
+		KUNIT_EXPECT_EQ(test, priv->regs[CS42L84_TSRS_PLUG_INT_STATUS], 0);
+		KUNIT_EXPECT_EQ(test, codec->tip_state, CS42L84_UNPLUG);
+		KUNIT_EXPECT_EQ(test, codec->ring_state, CS42L84_UNPLUG);
+		KUNIT_EXPECT_EQ(test, codec->hs_type, 0);
+		KUNIT_EXPECT_FALSE(test, codec->remote_active);
+		KUNIT_EXPECT_EQ(test, priv->regs[CS42L84_TSRS_PLUG_INT_MASK], 0xf3);
+	}
+}
+
 static void cs42l84_test_irq_sense_read_error(struct kunit *test)
 {
 	struct cs42l84_dcid_test_priv *priv = test->priv;
@@ -2313,6 +2348,7 @@ static struct kunit_case cs42l84_dcid_test_cases[] = {
 	KUNIT_CASE(cs42l84_test_remote_sense_error),
 	KUNIT_CASE(cs42l84_test_resume_sense_read_error),
 	KUNIT_CASE(cs42l84_test_irq_unplug_during_ring_check),
+	KUNIT_CASE(cs42l84_test_irq_unplug_retry),
 	KUNIT_CASE(cs42l84_test_irq_sense_read_error),
 	KUNIT_CASE(cs42l84_test_irq_mask_read_error),
 	KUNIT_CASE(cs42l84_test_dcid_decode_raw),

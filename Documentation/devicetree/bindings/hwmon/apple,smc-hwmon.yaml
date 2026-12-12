@@ -173,12 +173,13 @@ properties:
   "#thermal-sensor-cells":
     const: 1
     description:
-      The cell is the zero-based index of a temperature channel, counting
-      the temperature-* child nodes in order. With
-      apple,discover-temperatures, whose channel indices are not stable, the
-      only sensor is 1000, the hottest of the apple,soc-die-keys readings.
-      A thermal zone on it comes in addition to the macsmc_soc_die zone,
-      which is still registered for the users that look it up by name.
+      Sensor ID 1000 is reserved for the hottest reading among the keys
+      in apple,soc-die-keys, both with and without temperature discovery.
+      Without apple,discover-temperatures, a zero-based index can also
+      select a temperature-* child node in declaration order. With
+      discovery, channel indices are unstable and only ID 1000 is valid.
+      A thermal zone on ID 1000 comes in addition to the macsmc_soc_die
+      zone, which is still registered for the users that look it up by name.
 
   "#cooling-cells":
     const: 3

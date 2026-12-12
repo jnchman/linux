@@ -535,7 +535,8 @@ static int macaudio_test_spin(void *data)
 	for (;;) {
 		now = ktime_get();
 		if (!READ_ONCE(s->ma->spk_granted)) {
-			s->closed = now;
+			/* The lease may expire between the clock read and the gate read. */
+			s->closed = ktime_get();
 			break;
 		}
 		if (!ktime_before(now, s->deadline))
@@ -817,15 +818,20 @@ static void macaudio_spk_sleep_closes_the_gate_first(struct kunit *test)
 
 	macaudio_test_spk_card(test, &t, &macaudio_j316_cfg, SN012776_0DB);
 	macaudio_test_take(test, &t);
-	KUNIT_EXPECT_EQ(test, macaudio_test_write(test, &t, SPEAKER_LEASE_MAX_MS), 0);
 
+	/* Thread creation must not eat into the lease under test. */
 	z.ma = t.ma;
 	init_completion(&z.done);
-	mutex_lock(&t.ma->spk_mutex);
-	task = kthread_run(macaudio_test_sleep_prepare, &z, "spk-sleep");
+	task = kthread_create(macaudio_test_sleep_prepare, &z, "spk-sleep");
 	KUNIT_ASSERT_FALSE(test, IS_ERR(task));
-	for (i = 0; i < 100 && !READ_ONCE(t.ma->pm_quiesced); i++)
+	KUNIT_EXPECT_EQ(test, macaudio_test_write(test, &t, SPEAKER_LEASE_MAX_MS), 0);
+	mutex_lock(&t.ma->spk_mutex);
+	wake_up_process(task);
+	for (i = 0; i < 100; i++) {
+		if (READ_ONCE(t.ma->pm_quiesced) && !READ_ONCE(t.ma->spk_granted))
+			break;
 		usleep_range(500, 1000);
+	}
 
 	/* Closed at once, with the floor still waiting for the lock */
 	KUNIT_EXPECT_TRUE(test, READ_ONCE(t.ma->pm_quiesced));

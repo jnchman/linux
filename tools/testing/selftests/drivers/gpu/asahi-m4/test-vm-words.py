@@ -15,11 +15,31 @@ unpack_fixtures(OUT)
 mmu=(ROOT/'drivers/gpu/drm/asahi/mmu.rs').read_text()
 helpers='\n'.join(body(mmu,x) for x in ['const fn binding_wire_generation(', 'const fn application_ttb1('])
 r='''#![allow(dead_code)]\nconst TTBR_VALID:u64=1;const TTBR_ASID_SHIFT:usize=48;\n'''+helpers+'''
-fn main(){let expected=std::fs::read(std::env::args().nth(1).unwrap()).unwrap();let words:Vec<u64>=expected.chunks_exact(8).map(|b|u64::from_le_bytes(b.try_into().unwrap())).collect();let epochs=[0,1,254,255,256,257,u64::MAX];let mut i=0;for asid in 1usize..64{for epoch in epochs{let pa=0x804000000+asid as u64*0x4000;assert_eq!(pa|1|(asid as u64)<<48,words[i]);assert_eq!(binding_wire_generation(epoch)as u64,words[i+1]);assert_eq!(application_ttb1(pa,asid,false),words[i+2]);assert_eq!(application_ttb1(pa,asid,true),pa|1|(asid as u64)<<48);i+=3;}}assert_eq!(i,words.len());println!("441 M4 TTBAT/epoch C golden cases pass; all 63 application upper words zero; G15 shared upper words preserved");}
+fn main(){
+    let expected = std::fs::read(std::env::args().nth(1).unwrap()).unwrap();
+    let words: Vec<u64> = expected.chunks_exact(8)
+        .map(|b| u64::from_le_bytes(b.try_into().unwrap())).collect();
+    let mut i = 0;
+    for asid in 1usize..64 {
+        for epoch in [0,1,254,255,256,257,u64::MAX] {
+            let pa = 0x804000000 + asid as u64 * 0x4000;
+            let tag = 1 | (asid as u64) << 48;
+            assert_eq!(pa | tag, words[i]);
+            assert_eq!(binding_wire_generation(epoch) as u64, words[i+1]);
+            // The frozen C words still describe the reserved-RAM backend.
+            assert_eq!(application_ttb1(None, asid), words[i+2]);
+            assert_eq!(application_ttb1(Some(pa), asid), pa | tag);
+            assert_eq!(application_ttb1(Some(0x808000000), asid), 0x808000000 | tag);
+            i += 3;
+        }
+    }
+    assert_eq!(i, words.len());
+    println!("441 TTBAT/epoch cases with absent, shared and isolated upper roots");
+}
 '''
 
 # Exercise the actual root lookup and invalidation dispatch even after the bind
-# token is gone. M4 TTBAT roots omit the ASID tag used by published-root firmware.
+# token is gone. Context zero is untagged and application contexts carry the ASID.
 lookup=body(mmu,'fn contexts_naming_root(&self, ttb: u64, adopted: bool)')
 invalidate=body(mmu,'fn tlbi_contexts_naming_root(&self, iova: u64, size: usize)')
 extra=r"""
@@ -69,7 +89,7 @@ r=r.replace('fn main(){','fn main(){check_root_invalidation();',1)+extra
 subprocess.run(rustc()+['--edition','2021',str(OUT/'check-vm-words.rs'),'-o',str(OUT/'check-vm-words')],check=True)
 p=subprocess.run([str(OUT/'check-vm-words'),str(OUT/'vm-words.bin')],check=True,text=True,capture_output=True)
 assert 'new_adopted_with_user_upper(dev, geometry, &regions, false)' in uat
-assert 'application_ttb1(uat_inner.kernel_ttb1, idx, uat_inner.map_kernel_to_user)' in mmu
+assert 'user_upper' in body(mmu, 'fn new_adopted_inner('), 'missing isolated upper root'
 assert 'binding.generation = binding_wire_generation(incarnation)' in mmu
 print(p.stdout,end='');(OUT/'vm-words-tests.log').write_text(p.stdout)
 
@@ -134,3 +154,116 @@ lock_unit=OUT/'map-node-lock.rs';lock_unit.write_text(lock_source)
 subprocess.run(rustc()+['--edition=2021','--test',str(lock_unit),'-o',str(OUT/'map-node-lock')],check=True)
 subprocess.run([str(OUT/'map-node-lock')],check=True)
 print('Production kernel-map success/rollback keeps leaf mutations under PPL and scans naming roots only after releasing its mutex')
+
+# Replay the real unmap batch, including its error exit, with a recorded TLBI
+# backend. Model one bind slot and two additional aliases (including context 0).
+memory = (ROOT/'drivers/gpu/drm/asahi/mem.rs').read_text()
+batch = r'''
+#![allow(dead_code)]
+use std::ops::{Deref, DerefMut};
+const UAT_NUM_CTX: usize = 64;
+const GFP_KERNEL: usize = 0;
+type Result = std::result::Result<(), i32>;
+const PAGE:u64 = 16384;
+#[derive(Debug,PartialEq)]
+enum Op { Sync, Range(u8,usize,usize), Whole(u8), Done }
+use Op::*;
+static LOG: std::sync::Mutex<Vec<Op>> = std::sync::Mutex::new(Vec::new());
+mod mem {
+    use super::*;
+    __GLOBAL_BIT__
+    __GLOBAL__
+    pub fn sync(){ LOG.lock().unwrap().push(Sync); }
+    pub fn tlbi_asid(a:u8){ LOG.lock().unwrap().push(Whole(a)); }
+    pub fn tlbi_range(a:u8,v:usize,n:usize){ LOG.lock().unwrap().push(Range(a,v,n)); }
+    pub use tlbi_range as tlbi_range_or_asid;
+}
+struct KVec<T>(Vec<T>,bool);
+impl<T> KVec<T> {
+    fn new()->Self { Self(Vec::new(),false) }
+    fn push(&mut self,v:T,_flags:usize)->Result {
+        if self.1 { return Err(12); }
+        self.0.push(v); Ok(())
+    }
+}
+impl<T> Deref for KVec<T> { type Target=Vec<T>; fn deref(&self)->&Vec<T>{&self.0} }
+impl<T> DerefMut for KVec<T> { fn deref_mut(&mut self)->&mut Vec<T>{&mut self.0} }
+__LIMIT__
+__MERGE__
+#[derive(PartialEq)]
+enum UatFirmware { Handoff, PublishedRoots }
+impl UatFirmware { fn is_no_peer(&self)->bool {false} }
+struct Inner { firmware:UatFirmware, m4_adopted:bool }
+impl Inner {
+    fn lock(&self)->&Self {self}
+    fn contexts_naming_root(&self,_:u64,_:bool)->u64 { 1 | (1<<7) | (1<<63) }
+}
+struct Guard;
+impl Drop for Guard { fn drop(&mut self){LOG.lock().unwrap().push(Done);} }
+struct VmInner { uat_inner:Inner, deferred_tlbi:Option<KVec<(u64,u64)>> }
+impl VmInner {
+    fn mapping_addition(&mut self)->Guard {Guard}
+    fn slot(&self)->Option<u32>{Some(7)}
+    fn ttb(&self)->u64{0x804000000}
+    __METHODS__
+}
+__BATCH__
+impl UnmapBatch for VmInner {fn inner(&mut self)->&mut Self {self}}
+fn main(){
+    let mut vm=VmInner{uat_inner:Inner{firmware:UatFirmware::Handoff,m4_adopted:true},
+                       deferred_tlbi:None};
+    for count in [63,64,65] {
+        for global in [false,true] {
+            let mut spans:Vec<_>=(0..count).map(|i| (i*4*PAGE,2*PAGE)).collect();
+            if global { spans.last_mut().unwrap().0=0xfffffc2000000000; }
+            let result=vm.with_deferred_tlbi(|v|{
+                for &(va,_) in spans.iter().rev() {
+                    v.invalidate_or_defer(va+PAGE,PAGE);
+                    v.invalidate_or_defer(va,PAGE);
+                    v.invalidate_or_defer(va,PAGE);
+                }
+                Err(5) // A later unmap failed. Flush the earlier removals anyway.
+            });
+            assert_eq!(result,Err(5));
+            assert!(vm.deferred_tlbi.is_none());
+            let whole=count>64 && !global;
+            let mut expected=vec![];
+            for aliases in [&[7][..],&[0,7,63][..]] {
+                expected.push(Sync);
+                for &a in aliases {
+                    if whole {
+                        if aliases.len()==1 || a!=7 { expected.push(Whole(a)); }
+                    } else {
+                        for &(va,n) in &spans { expected.push(Range(a,va as usize,n as usize)); }
+                    }
+                }
+                expected.push(Sync);
+            }
+            expected.push(Done);
+            assert_eq!(std::mem::take(&mut *LOG.lock().unwrap()),expected);
+        }
+    }
+    vm.with_deferred_tlbi(|v|{
+        v.deferred_tlbi.as_mut().unwrap().1=true;
+        v.invalidate_or_defer(0,16384);
+        assert_eq!(*LOG.lock().unwrap(),[Sync,Range(7,0,16384),Sync,Sync,
+            Range(0,0,16384),Range(7,0,16384),Range(63,0,16384),Sync]);
+        Ok(())
+    }).unwrap();
+    println!("63/64/65 merged ranges, global leaves, partial failure and immediate fallback pass");
+}
+'''
+batch = batch.replace('__LIMIT__', next(line for line in mmu.splitlines()
+                                        if line.startswith('const DEFERRED_TLBI_MAX_RANGES:')))
+batch = batch.replace('__GLOBAL_BIT__', next(line for line in memory.splitlines()
+                                             if line.startswith('const UAT_UPPER_HALF:')))
+batch = batch.replace('__GLOBAL__', body(memory, 'pub(crate) fn may_be_global('))
+batch = batch.replace('__MERGE__', body(mmu, 'fn merge_tlbi_ranges('))
+batch = batch.replace('__BATCH__', body(mmu, 'trait UnmapBatch'))
+batch = batch.replace('__METHODS__', '\n'.join(body(mmu, 'fn '+name+'(') for name in (
+    'tlbi_range', 'tlbi_context_mask', 'tlbi_contexts_naming_root',
+    'invalidate_or_defer', 'flush_deferred_tlbi')))
+unit = OUT/'tlbi-batch.rs'
+unit.write_text(batch)
+subprocess.run(rustc()+['--edition=2021',str(unit),'-o',str(unit.with_suffix(''))],check=True)
+subprocess.run([str(unit.with_suffix(''))],check=True)

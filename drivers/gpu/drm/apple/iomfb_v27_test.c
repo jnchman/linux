@@ -1770,7 +1770,11 @@ struct v27_panel_curve_wire {
 	unsigned int hints;
 	u32 reply_version;
 	u32 reply_curve_type;
+	u32 get_status;
 	u32 set_status;
+	u32 second_status;
+	bool hold_ack;
+	bool bad_args;
 	unsigned int get_calls;
 	unsigned int set_calls;
 	u64 set_masks[4];
@@ -1809,8 +1813,13 @@ static int v27_panel_curve_send(struct apple_dcp *dcp, u8 endpoint, u64 message)
 	out = in + hdr->in_len;
 	w->last_in_len = hdr->in_len;
 	w->last_out_len = hdr->out_len;
-	w->last_block_type = get_unaligned_le32(in + 8);
-	w->last_param_count = get_unaligned_le32(in + 0x50);
+	if (hdr->in_len >= 0x54) {
+		w->last_block_type = get_unaligned_le32(in + 8);
+		w->last_param_count = get_unaligned_le32(in + 0x50);
+		w->bad_args |= w->last_block_type != 0x34 || w->last_param_count != 4 ||
+			       get_unaligned_le32(in + 12) || get_unaligned_le64(in + 16) ||
+			       get_unaligned_le64(in + 24);
+	}
 
 	if (!memcmp(hdr->tag, "005A", 4)) {
 		if (get_unaligned_le32(in) == 15) {
@@ -1826,9 +1835,12 @@ static int v27_panel_curve_send(struct apple_dcp *dcp, u8 endpoint, u64 message)
 	} else if (!memcmp(hdr->tag, "021A", 4)) {
 		w->get_calls++;
 		w->last_data_size = get_unaligned_le64(in + 0x54);
+		w->bad_args |= hdr->in_len != 0x5c || hdr->out_len != 0x1004 ||
+			       get_unaligned_le64(in + 0x20) != 7 || w->last_data_size != 0x290;
 		memset(out, 0, hdr->out_len);
 		put_unaligned_le32(w->reply_version, out);
 		put_unaligned_le32(w->reply_curve_type, out + 8);
+		put_unaligned_le32(w->get_status, out + 0x1000);
 	} else if (!memcmp(hdr->tag, "911A", 4)) {
 		if (w->set_calls < ARRAY_SIZE(w->set_masks))
 			w->set_masks[w->set_calls] = get_unaligned_le64(in + 0x20);
@@ -1836,7 +1848,10 @@ static int v27_panel_curve_send(struct apple_dcp *dcp, u8 endpoint, u64 message)
 		w->last_data_size = get_unaligned_le64(in + 0x1054);
 		w->last_curve_version = get_unaligned_le32(in + 0x54);
 		w->last_curve_type = get_unaligned_le32(in + 0x5c);
-		put_unaligned_le32(w->set_status, out);
+		w->bad_args |= hdr->in_len != 0x106c || hdr->out_len != 4 ||
+			       w->last_data_size != 0x290 || w->last_curve_version != 1 ||
+			       memchr_inv(in + 0x58, 0, 0x290 - 4);
+		put_unaligned_le32(w->set_calls == 2 ? w->second_status : w->set_status, out);
 	} else {
 		return 0;
 	}
@@ -1844,7 +1859,8 @@ static int v27_panel_curve_send(struct apple_dcp *dcp, u8 endpoint, u64 message)
 	WRITE_ONCE(w->pending_ack,
 		   FIELD_PREP(IOMFB_MESSAGE_TYPE, IOMFB_MESSAGE_TYPE_MSG) |
 		   FIELD_PREP(IOMFB_MSG_CONTEXT, ctx) | IOMFB_MSG_ACK);
-	schedule_work(&w->ack_work);
+	if (!w->hold_ack)
+		schedule_work(&w->ack_work);
 	return 0;
 }
 
@@ -1956,6 +1972,7 @@ static void v27_panel_curve_clear_active_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, w->last_data_size, 0x290ULL);
 	KUNIT_EXPECT_EQ(test, w->last_curve_version, 1U);
 	KUNIT_EXPECT_EQ(test, w->last_curve_type, 0U);
+	KUNIT_EXPECT_FALSE(test, w->bad_args);
 	KUNIT_EXPECT_TRUE(test, READ_ONCE(dcp->panel_curve_checked));
 
 	/* Cached on subsequent EDR transitions. */
@@ -2017,6 +2034,80 @@ static void v27_panel_curve_clear_error_once_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, w->set_calls, 3U);
 }
 
+static void v27_panel_curve_status_test(struct kunit *test)
+{
+	struct v27_panel_curve_wire *w = v27_panel_curve_init(test);
+	struct apple_dcp *dcp = &w->dcp;
+
+	w->reply_version = 1;
+	w->reply_curve_type = 2;
+	w->get_status = 1;
+	KUNIT_EXPECT_EQ(test, dcp_panel_clear_layer0_curve(dcp), -EREMOTEIO);
+	KUNIT_EXPECT_EQ(test, w->set_calls, 0U);
+	KUNIT_EXPECT_EQ(test, dcp_panel_clear_layer0_curve(dcp), 0);
+	KUNIT_EXPECT_EQ(test, w->get_calls, 1U);
+
+	iomfb_sleep_v27(dcp);
+	w->get_status = 0;
+	w->second_status = 1;
+	KUNIT_EXPECT_EQ(test, dcp_panel_clear_layer0_curve(dcp), -EREMOTEIO);
+	KUNIT_EXPECT_EQ(test, w->set_calls, 2U);
+	KUNIT_EXPECT_EQ(test, w->set_masks[0], 7ULL);
+	KUNIT_EXPECT_EQ(test, w->set_masks[1], 1ULL);
+	KUNIT_EXPECT_EQ(test, dcp_panel_clear_layer0_curve(dcp), 0);
+	KUNIT_EXPECT_EQ(test, w->get_calls, 2U);
+
+	iomfb_sleep_v27(dcp);
+	w->reply_version = 2;
+	KUNIT_EXPECT_EQ(test, dcp_panel_clear_layer0_curve(dcp), 0);
+	KUNIT_EXPECT_EQ(test, w->get_calls, 3U);
+	KUNIT_EXPECT_EQ(test, w->set_calls, 2U);
+}
+
+static void v27_panel_curve_late_ack_test(struct kunit *test)
+{
+	struct v27_panel_curve_wire *w = v27_panel_curve_init(test);
+	struct apple_dcp *dcp = &w->dcp;
+
+	w->reply_version = 1;
+	w->reply_curve_type = 2;
+	w->hold_ack = true;
+	KUNIT_EXPECT_EQ(test, dcp_panel_clear_layer0_curve(dcp), -ETIMEDOUT);
+	KUNIT_ASSERT_NE(test, READ_ONCE(w->pending_ack), 0ULL);
+	v27_panel_curve_ack_work(&w->ack_work);
+	KUNIT_EXPECT_EQ(test, dcp_panel_clear_layer0_curve(dcp), 0);
+	KUNIT_EXPECT_EQ(test, w->get_calls, 1U);
+	KUNIT_EXPECT_EQ(test, w->set_calls, 0U);
+	KUNIT_EXPECT_EQ(test, dcp->ch_cmd.depth, 0);
+}
+
+static void v27_panel_curve_eligibility_test(struct kunit *test)
+{
+	struct v27_panel_curve_wire *w = v27_panel_curve_init(test);
+	struct apple_dcp *dcp = &w->dcp;
+	struct dcp_method_entry *methods;
+
+	methods = kunit_kcalloc(test, dcpep_num_methods, sizeof(*methods), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, methods);
+	w->reply_version = 1;
+	w->reply_curve_type = 2;
+	dcp->panel.width_mm = 0;
+	KUNIT_EXPECT_EQ(test, dcp_panel_clear_layer0_curve(dcp), 0);
+	dcp->panel.width_mm = 345;
+	dcp->panel.edr_ceiling = 0;
+	KUNIT_EXPECT_EQ(test, dcp_panel_clear_layer0_curve(dcp), 0);
+	dcp->panel.edr_ceiling = 8000;
+	dcp->panel.peak_nits = 0;
+	KUNIT_EXPECT_EQ(test, dcp_panel_clear_layer0_curve(dcp), 0);
+	dcp->panel.peak_nits = 1600;
+	methods[dcpep_v27_get_block_a120] = dcp->v27_methods[dcpep_v27_get_block_a120];
+	dcp->v27_methods = methods;
+	KUNIT_EXPECT_EQ(test, dcp_panel_clear_layer0_curve(dcp), 0);
+	KUNIT_EXPECT_FALSE(test, dcp->panel_curve_checked);
+	KUNIT_EXPECT_EQ(test, w->get_calls, 0U);
+	KUNIT_EXPECT_EQ(test, w->set_calls, 0U);
+}
+
 static void v27_external_backlight_update_test(struct kunit *test)
 {
 	struct apple_dcp *dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
@@ -2064,6 +2155,9 @@ static struct kunit_case v27_cases[] = {
 	KUNIT_CASE(v27_panel_curve_clear_active_test),
 	KUNIT_CASE(v27_panel_curve_clear_absent_test),
 	KUNIT_CASE(v27_panel_curve_clear_error_once_test),
+	KUNIT_CASE(v27_panel_curve_status_test),
+	KUNIT_CASE(v27_panel_curve_late_ack_test),
+	KUNIT_CASE(v27_panel_curve_eligibility_test),
 	{}
 };
 

@@ -6149,6 +6149,7 @@ VISIBLE_IF_KUNIT int dcp_panel_clear_layer0_curve(struct apple_dcp *dcp)
 	if (!dcp_panel_edr_supported(dcp) || !iomfb_uses_queue(dcp) ||
 	    !dcp->v27_methods ||
 	    !dcp->v27_methods[dcpep_v27_get_block_a120].tag[0] ||
+	    !dcp->v27_methods[dcpep_v27_set_block_a119].tag[0] ||
 	    READ_ONCE(dcp->panel_curve_checked))
 		return 0;
 	WRITE_ONCE(dcp->panel_curve_checked, true);

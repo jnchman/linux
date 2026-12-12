@@ -142,7 +142,14 @@ static int apple_rtkit_helper_shmem_setup(void *cookie, struct apple_rtkit_shmem
 
 static void apple_rtkit_helper_shmem_destroy(void *cookie, struct apple_rtkit_shmem *bfr)
 {
-	// no-op
+	struct apple_rtkit_helper *helper = cookie;
+
+	/* SRAM and inherited mappings are owned by the device, not this request. */
+	if (!bfr->buffer)
+		return;
+
+	dma_free_coherent(helper->dev, bfr->size, bfr->buffer, bfr->iova);
+	bfr->buffer = NULL;
 }
 
 static const struct apple_rtkit_ops apple_rtkit_helper_ops = {
@@ -161,8 +168,11 @@ static void apple_rtkit_helper_release(void *data)
 {
 	struct apple_rtkit_helper *helper = data;
 
-	/* The current session object: a hibernation restore may have replaced it. */
-	apple_rtkit_free_retaining_buffers(helper->rtk);
+	/* Probe can fail after starting the CPU but before a successful wake. */
+	if (helper->adopted || apple_rtkit_helper_cpu_running(helper))
+		apple_rtkit_free_retaining_buffers(helper->rtk);
+	else
+		apple_rtkit_free(helper->rtk);
 }
 
 static void apple_rtkit_helper_release_slp_ddr(void *unused)
@@ -445,11 +455,13 @@ static int apple_rtkit_helper_probe(struct platform_device *pdev)
 		return 0;
 	}
 
-	helper->rtk =
-		devm_apple_rtkit_init(dev, helper, NULL, 0, &apple_rtkit_helper_ops);
+	helper->rtk = apple_rtkit_init(dev, helper, NULL, 0, &apple_rtkit_helper_ops);
 	if (IS_ERR(helper->rtk))
 		return dev_err_probe(dev, PTR_ERR(helper->rtk),
 				     "Failed to initialize RTKit\n");
+	ret = devm_add_action_or_reset(dev, apple_rtkit_helper_release, helper);
+	if (ret)
+		return ret;
 	if (of_device_is_compatible(dev->of_node, "apple,t6030-mtp"))
 		apple_rtkit_set_oslog_echo(helper->rtk, true);
 

@@ -1,6 +1,63 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 /* Exercise the admission predicate used for Speaker/Speakers DT links. */
+#include <kunit/device.h>
 #include <kunit/test.h>
+
+static int macaudio_test_idle_failure(struct snd_soc_dai *dai, unsigned int tx_mask,
+				      unsigned int rx_mask, int tx_mode, int rx_mode)
+{
+	return -EIO;
+}
+
+static void macaudio_admission_idle_failure(struct kunit *test)
+{
+	static const struct snd_soc_dai_ops ops = {
+		.set_tdm_idle = macaudio_test_idle_failure,
+	};
+	struct snd_soc_dai_driver driver = { .ops = &ops };
+	struct ma_codec_idle idle[3] = {
+		{ .idle_mode = SND_SOC_DAI_TDM_IDLE_ZERO, .idle_mask = BIT(1) },
+	};
+	struct macaudio_link_props props = {
+		.is_speakers = true,
+		.tdm_mask = BIT(0) | BIT(2) | BIT(4),
+		.codecs = idle,
+	};
+	struct snd_soc_dai *amps[ARRAY_SIZE(idle)];
+	struct snd_soc_pcm_runtime *rtd;
+	struct macaudio_snd_data *ma;
+	struct device *dev;
+	unsigned int i;
+
+	dev = kunit_device_register(test, "macaudio-tdm");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	ma = kunit_kzalloc(test, sizeof(*ma), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ma);
+	ma->link_props = &props;
+	snd_soc_card_set_drvdata(&ma->card, ma);
+	rtd = kunit_kzalloc(test, sizeof(*rtd), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, rtd);
+	rtd->card = &ma->card;
+	rtd->dai_link = kunit_kzalloc(test, sizeof(*rtd->dai_link), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, rtd->dai_link);
+	rtd->dai_link->num_codecs = ARRAY_SIZE(amps);
+	rtd->dais = amps;
+	for (i = 0; i < ARRAY_SIZE(amps); i++) {
+		amps[i] = kunit_kzalloc(test, sizeof(*amps[i]), GFP_KERNEL);
+		KUNIT_ASSERT_NOT_NULL(test, amps[i]);
+		amps[i]->driver = &driver;
+		amps[i]->dev = dev;
+		amps[i]->name = "amp";
+	}
+
+	/* An idle failure on the first amp must stop the whole backend. */
+	KUNIT_EXPECT_EQ(test, macaudio_be_init(rtd), -EIO);
+	KUNIT_EXPECT_EQ(test, snd_soc_dai_tdm_mask_get(amps[1], SNDRV_PCM_STREAM_PLAYBACK), 0U);
+
+	idle[0].idle_mode = SND_SOC_DAI_TDM_IDLE_NONE;
+	KUNIT_EXPECT_EQ(test, macaudio_be_init(rtd), 0);
+	KUNIT_EXPECT_EQ(test, snd_soc_dai_tdm_mask_get(amps[2], SNDRV_PCM_STREAM_PLAYBACK), BIT(4));
+}
 
 static void macaudio_admission_needs_a_safe_level(struct kunit *test)
 {
@@ -77,6 +134,7 @@ static void macaudio_admission_fixed_ceiling_is_lease_only(struct kunit *test)
 }
 
 static struct kunit_case macaudio_admission_cases[] = {
+	KUNIT_CASE(macaudio_admission_idle_failure),
 	KUNIT_CASE(macaudio_admission_needs_a_safe_level),
 	KUNIT_CASE(macaudio_admission_fixed_ceiling_is_lease_only),
 	{}

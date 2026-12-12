@@ -605,6 +605,52 @@ static void apple_dart_test_stream_bounds(struct kunit *test)
 	pm_runtime_disable(dart->dev);
 }
 
+static void apple_dart_test_paired_groups(struct kunit *test)
+{
+	struct apple_dart_master_cfg cfg = {};
+	struct iommu_group *group, *found;
+	struct apple_dart *first, *second;
+	struct device *dev;
+
+	first = apple_dart_test_t8110(test, "apple-dart-group-a");
+	second = apple_dart_test_t8110(test, "apple-dart-group-b");
+	dev = kunit_device_register(test, "apple-dart-group-master");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	dev->iommu = kunit_kzalloc(test, sizeof(*dev->iommu), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, dev->iommu);
+	dev->iommu->priv = &cfg;
+	cfg.stream_maps[0].dart = first;
+	cfg.stream_maps[1].dart = second;
+	__set_bit(0, cfg.stream_maps[0].sidmap);
+	__set_bit(0, cfg.stream_maps[1].sidmap);
+
+	group = iommu_group_alloc();
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, group);
+	second->sid2group[0] = group;
+	found = apple_dart_device_group(dev);
+	KUNIT_EXPECT_PTR_EQ(test, found, ERR_PTR(-EINVAL));
+	if (!IS_ERR(found))
+		iommu_group_put(found);
+
+	first->sid2group[0] = group;
+	found = apple_dart_device_group(dev);
+	KUNIT_EXPECT_PTR_EQ(test, found, group);
+	if (!IS_ERR(found))
+		iommu_group_put(found);
+
+	second->sid2group[0] = NULL;
+	found = apple_dart_device_group(dev);
+	KUNIT_EXPECT_PTR_EQ(test, found, ERR_PTR(-EINVAL));
+	if (!IS_ERR(found))
+		iommu_group_put(found);
+
+	first->sid2group[0] = NULL;
+	iommu_group_put(group);
+	dev->iommu = NULL;
+	pm_runtime_disable(second->dev);
+	pm_runtime_disable(first->dev);
+}
+
 static void apple_dart_test_unmap_flush_after_publish_failure(struct kunit *test)
 {
 	struct iommu_iotlb_gather gather = { .start = 0, .end = SZ_16K - 1 };
@@ -3117,6 +3163,7 @@ static struct kunit_case apple_dart_test_cases[] = {
 	KUNIT_CASE(apple_dart_test_topology),
 	KUNIT_CASE(apple_dart_test_iommu_specifiers),
 	KUNIT_CASE(apple_dart_test_stream_bounds),
+	KUNIT_CASE(apple_dart_test_paired_groups),
 	KUNIT_CASE(apple_dart_test_j516c_sep_window),
 	KUNIT_CASE(apple_dart_test_consumer_window),
 	KUNIT_CASE(apple_dart_test_t8122_consumer_window),

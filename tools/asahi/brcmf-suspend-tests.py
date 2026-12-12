@@ -220,11 +220,18 @@ static bool apple_sleep_radio_wake_relayed(void) {return relayed;}
 static u32 brcmf_pcie_read_ram32(struct brcmf_pciedev_info *d,u32 off) {
  assert(device_present && off==d->ci->ramsize-4);return tcm_shared;}
 static void disable_irq(int irq) {(void)irq;irq_depth++;}
-static void enable_irq(int irq) {(void)irq;assert(irq_depth>0);irq_depth--;}
+static void enable_irq(int irq) {
+ (void)irq;assert(irq_depth>0);
+ assert(device_present || devinfo.d3_suspended);
+ irq_depth--;
+}
 static void synchronize_irq(int irq) {(void)irq;assert(devinfo.d3_suspended);sync_irqs++;}
 static void irq_wake_thread(int irq,void *id) {(void)irq;(void)id;kicks++;}
 /* The function stayed in D0 with its link up: no handler may run during the restore. */
-static void pci_restore_state(struct pci_dev *p) {assert(irq_depth==1);p->state_saved=false;}
+static void pci_restore_state(struct pci_dev *p) {
+ assert(device_present && irq_depth==1);
+ p->state_saved=false;
+}
 static bool pci_device_is_present(struct pci_dev *p) {(void)p;return device_present;}
 static void brcmf_pcie_disable_irq_wake(struct brcmf_pciedev_info *d) {d->irq_wake_enabled=false;}
 static int brcmf_pcie_pm_leave_D3(struct device *dev);
@@ -746,6 +753,17 @@ for(int up=0;up<2;up++)for(int fail=0;fail<2;fail++) {
  assert(devinfo.d3_suspended && resumed_calls==1 && last_resumed_err==-EUCLEAN);
  assert(!removes && !probes && bar_reads==1);
  assert(brcmf_pcie_quick_check_isr(0,&devinfo)==IRQ_NONE && bar_reads==1);cases++;
+ /* A lost WoWLAN endpoint must not be unmasked or kicked on resume. */
+ reset();devinfo.wowl_irq=devinfo.wowl_enabled=true;
+ assert(!brcmf_pcie_pm_enter_D3(&device) && devinfo.irq_wake_enabled);
+ device_present=false;
+ assert(brcmf_pcie_pm_leave_D3(&device)==-ENODEV);
+ assert(!devinfo.wowl_sleeping && !devinfo.irq_wake_enabled && !irq_depth);
+ assert(devinfo.state==BRCMFMAC_PCIE_STATE_DOWN && devinfo.d3_suspended);
+ assert(!kicks && !devinfo.intr && !devinfo.timer && !removes && !probes);
+ assert(bus.state==BRCMF_BUS_DOWN && msgbuf.tx_suspended && ndev[0].stopped);
+ assert(resumed_calls==1 && last_resumed_err==-ENODEV);
+ assert(brcmf_pcie_quick_check_isr(0,&devinfo)==IRQ_NONE && !bar_reads);cases++;
  /* An absent PCIe endpoint on s2idle_d0 resume returns -ENODEV without
   * touching BAR0, notifies radio sleep with -ENODEV, and arms d3_suspended
   * so spurious MSIs do not read BAR0. */

@@ -3918,32 +3918,32 @@ static int brcmf_pcie_pm_leave_D3(struct device *dev)
 	}
 
 	/*
-	 * In both sleeps the function and its link stayed in D0. Keep the
-	 * handlers off the device while pci_restore_state() rewrites its config
-	 * space, ASPM/L1SS and MSI state.
+	 * Both s2idle paths expect the function to stay in D0. Keep the
+	 * handlers off the device until the link is checked and PCI config,
+	 * ASPM/L1SS and MSI state are restored, or BAR access is blocked.
 	 */
-	if (devinfo->wowl_sleeping) {
+	if (devinfo->wowl_sleeping || devinfo->s2idle_d0) {
 		disable_irq(devinfo->pdev->irq);
-		pci_restore_state(devinfo->pdev);
-		enable_irq(devinfo->pdev->irq);
-		brcmf_pcie_disable_irq_wake(devinfo);
-		brcmf_pcie_wowl_wake(bus, devinfo);
-		brcmf_pcie_l1_hold_sync(devinfo);
-		return 0;
-	}
-
-	if (devinfo->s2idle_d0) {
 		devinfo->s2idle_d0 = false;
 		if (!pci_device_is_present(devinfo->pdev)) {
 			brcmf_err(bus, "PCIe device absent on s2idle resume, skipping BAR access\n");
 			devinfo->state = BRCMFMAC_PCIE_STATE_DOWN;
 			WRITE_ONCE(devinfo->d3_suspended, true);
+			devinfo->wowl_sleeping = false;
+			brcmf_pcie_disable_irq_wake(devinfo);
+			enable_irq(devinfo->pdev->irq);
 			apple_radio_sleep_endpoint_resumed(dev, -ENODEV);
 			return -ENODEV;
 		}
-		disable_irq(devinfo->pdev->irq);
 		pci_restore_state(devinfo->pdev);
 		enable_irq(devinfo->pdev->irq);
+		if (devinfo->wowl_sleeping) {
+			brcmf_pcie_disable_irq_wake(devinfo);
+			brcmf_pcie_wowl_wake(bus, devinfo);
+			brcmf_pcie_l1_hold_sync(devinfo);
+			return 0;
+		}
+
 		intmask = brcmf_pcie_read_pcie32(devinfo,
 						 devinfo->reginfo->intmask);
 		if (intmask != 0 && intmask != 0xffffffff) {

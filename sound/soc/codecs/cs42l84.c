@@ -1815,6 +1815,16 @@ static void cs42l84_set_interrupt_masks(struct cs42l84_private *cs42l84,
 			val);
 }
 
+/* Only a seated tip needs ring interrupts to catch a late insertion. */
+static void cs42l84_set_tip_masks(struct cs42l84_private *cs42l84)
+{
+	unsigned int mask = CS42L84_RS_PLUG | CS42L84_RS_UNPLUG;
+
+	if (cs42l84->tip_state == CS42L84_PLUG)
+		mask = 0;
+	cs42l84_set_interrupt_masks(cs42l84, mask);
+}
+
 static irqreturn_t cs42l84_irq_thread(int irq, void *data)
 {
 	struct cs42l84_private *cs42l84 = (struct cs42l84_private *)data;
@@ -1906,10 +1916,8 @@ static irqreturn_t cs42l84_irq_thread(int irq, void *data)
 					cs42l84_revert_hs(cs42l84);
 					snd_soc_jack_report(cs42l84->jack, 0,
 							    SND_JACK_HEADSET);
-				} else {
-					/* Unmask ring sense interrupts */
-					cs42l84_set_interrupt_masks(cs42l84, 0);
 				}
+				cs42l84_set_tip_masks(cs42l84);
 				break;
 			case CS42L84_UNPLUG:
 				cs42l84->ring_state = CS42L84_UNPLUG;
@@ -1920,9 +1928,7 @@ static irqreturn_t cs42l84_irq_thread(int irq, void *data)
 				snd_soc_jack_report(cs42l84->jack, 0,
 						    SND_JACK_HEADSET);
 
-				/* Mask ring sense interrupts */
-				cs42l84_set_interrupt_masks(cs42l84,
-							    CS42L84_RS_PLUG | CS42L84_RS_UNPLUG);
+				cs42l84_set_tip_masks(cs42l84);
 				break;
 			default:
 				cs42l84->ring_state = CS42L84_TRANS;
@@ -1939,8 +1945,10 @@ static irqreturn_t cs42l84_irq_thread(int irq, void *data)
 
 		if (current_ring_state != cs42l84->ring_state) {
 			cs42l84->ring_state = current_ring_state;
-			if (current_ring_state == CS42L84_PLUG)
+			if (current_ring_state == CS42L84_PLUG) {
 				cs42l84_detect_hs(cs42l84);
+				cs42l84_set_tip_masks(cs42l84);
+			}
 		}
 	}
 
@@ -2479,20 +2487,14 @@ static void cs42l84_resume_plug_detect(struct cs42l84_private *cs42l84)
 	} else if (cs42l84->tip_state == CS42L84_PLUG) {
 		cs42l84->ring_state = CS42L84_UNPLUG;
 		cs42l84_detect_hs(cs42l84);
-		if (cs42l84->tip_state == CS42L84_PLUG)
-			cs42l84_set_interrupt_masks(cs42l84, 0);
-		else
-			cs42l84_set_interrupt_masks(cs42l84,
-						    CS42L84_RS_PLUG |
-						    CS42L84_RS_UNPLUG);
+		cs42l84_set_tip_masks(cs42l84);
 	} else {
 		cs42l84->ring_state = CS42L84_UNPLUG;
 		/* As on an unplug: the cache may hold a headset's bias */
 		cs42l84_revert_hs(cs42l84);
 		cs42l84->hs_type = 0;
 		snd_soc_jack_report(cs42l84->jack, 0, SND_JACK_HEADSET);
-		cs42l84_set_interrupt_masks(cs42l84,
-					    CS42L84_RS_PLUG | CS42L84_RS_UNPLUG);
+		cs42l84_set_tip_masks(cs42l84);
 	}
 }
 

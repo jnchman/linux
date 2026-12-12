@@ -2077,6 +2077,27 @@ static void cs42l84_test_resume_tip_sense_paths(struct kunit *test)
 			CS42L84_RS_PLUG | CS42L84_RS_UNPLUG);
 }
 
+static void cs42l84_test_irq_unplug_during_ring_check(struct kunit *test)
+{
+	struct cs42l84_dcid_test_priv *priv = test->priv;
+	struct cs42l84_private *codec = &priv->cs42l84;
+
+	/* Tip detected first, then the ring seats and prompts a second check. */
+	codec->tip_state = CS42L84_PLUG;
+	codec->hs_type = SND_JACK_HEADPHONE;
+	priv->regs[CS42L84_TSRS_PLUG_INT_MASK] = 0xf0;
+	priv->regs[CS42L84_TSRS_PLUG_INT_STATUS] = CS42L84_RS_PLUG;
+	priv->regs[CS42L84_TSRS_PLUG_STATUS] = CS42L84_TSRS_PLUG_VAL_MASK;
+	priv->unplug_on_trigger = true;
+
+	KUNIT_EXPECT_EQ(test, cs42l84_irq_thread(0, codec), IRQ_HANDLED);
+	KUNIT_EXPECT_EQ(test, priv->trigger_count, 1U);
+	KUNIT_EXPECT_EQ(test, codec->tip_state, CS42L84_UNPLUG);
+	KUNIT_EXPECT_EQ(test, codec->hs_type, 0);
+	KUNIT_EXPECT_EQ(test, codec->dcid.status, CS42L84_DCID_UNPLUGGED);
+	KUNIT_EXPECT_EQ(test, priv->regs[CS42L84_TSRS_PLUG_INT_MASK], 0xf3);
+}
+
 static void cs42l84_test_irq_sense_read_error(struct kunit *test)
 {
 	struct cs42l84_dcid_test_priv *priv = test->priv;
@@ -2116,6 +2137,7 @@ static void cs42l84_test_irq_mask_read_error(struct kunit *test)
 }
 
 static struct kunit_case cs42l84_dcid_test_cases[] = {
+	KUNIT_CASE(cs42l84_test_irq_unplug_during_ring_check),
 	KUNIT_CASE(cs42l84_test_irq_sense_read_error),
 	KUNIT_CASE(cs42l84_test_irq_mask_read_error),
 	KUNIT_CASE(cs42l84_test_dcid_decode_raw),

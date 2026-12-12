@@ -1764,6 +1764,7 @@ struct v27_panel_curve_wire {
 	struct apple_dcp dcp;
 	struct work_struct ack_work;
 	u64 pending_ack;
+	bool unplug_on_param;
 	u32 param_status;
 	u32 minimum;
 	unsigned int selections;
@@ -1823,6 +1824,8 @@ static int v27_panel_curve_send(struct apple_dcp *dcp, u8 endpoint, u64 message)
 
 	if (!memcmp(hdr->tag, "005A", 4)) {
 		if (get_unaligned_le32(in) == 15) {
+			if (w->unplug_on_param)
+				dcp->typec_generation++;
 			w->minimum = get_unaligned_le32(in + 4);
 			put_unaligned_le32(w->param_status, out);
 		} else {
@@ -1948,6 +1951,13 @@ static void v27_adaptive_result_test(struct kunit *test)
 	w->param_status = 1;
 	KUNIT_EXPECT_LT(test, iomfb_modeset_v27(dcp, state), 0);
 	KUNIT_EXPECT_EQ(test, w->minimum, 0U);
+	KUNIT_EXPECT_EQ(test, w->selections, 2U);
+	KUNIT_EXPECT_EQ(test, w->hints, 4U);
+
+	/* A reply from the departed sink cannot select a timing on the next one. */
+	w->param_status = 0;
+	w->unplug_on_param = true;
+	KUNIT_EXPECT_EQ(test, iomfb_modeset_v27(dcp, state), -ESTALE);
 	KUNIT_EXPECT_EQ(test, w->selections, 2U);
 	KUNIT_EXPECT_EQ(test, w->hints, 4U);
 }

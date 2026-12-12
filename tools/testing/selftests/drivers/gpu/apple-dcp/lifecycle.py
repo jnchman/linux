@@ -2657,6 +2657,9 @@ def adaptive_result(root):
     branch = block(template, 'if (keep_mode || DCP_FW_NAME(dcp_fw27_keep_panel_mode)')
     start = template.index(branch)
     branch = template[start:template.index('#else', start)]
+    dither = block(template, 'if (dcp->fw_compat == DCP_FIRMWARE_V_27_0 && !dcp_has_panel(dcp) && !paired &&')
+    h17p = block(template, template.index('if (dcp->hw.iomfb_method_profile ==', template.index(
+        'The external H17P display reports a link')))
     return r'''
 #include <assert.h>
 #include <errno.h>
@@ -2665,6 +2668,7 @@ def adaptive_result(root):
 #include <stddef.h>
 #include <stdlib.h>
 typedef uint32_t u32;
+typedef uint64_t u64;
 #define U32_MAX UINT32_MAX
 struct kref { int n; };
 struct completion { unsigned n; };
@@ -2677,7 +2681,10 @@ struct dcp_set_digital_out_mode_req { u32 color_mode_id, timing_mode_id; };
 struct dcp_set_parameter_dcp { u32 param, value[8], count; };
 enum { dcpep_set_parameter_dcp, dcpep_set_digital_out_mode };
 struct apple_dcp {
-    bool vrr_enabled;
+    bool vrr_enabled, output_pq, pq_cm_mode0, panel, typec;
+    u64 typec_generation;
+    int fw_compat;
+    struct { int iomfb_method_profile; } hw;
     struct { bool uncertain; } vrr_floor;
     int fixed_connector_type, connector_type;
     bool clamshell;
@@ -2706,6 +2713,19 @@ struct apple_dcp {
 #define dcp_peer_needs_pair_v27(...) false
 static int peer = -EOPNOTSUPP;
 static bool inherit, queued, reject;
+static int replace_at = -1;
+static unsigned cm_calls;
+static int cm_result;
+static struct { char tag[4]; } dcp_methods[1];
+#define DCP_FIRMWARE_V_27_0 27
+#define DCP_IOMFB_METHODS_H17P_EXTERNAL 2
+#define dcpep_v27_cm_mode_a007 0
+#define dcp_is_typec_output(d) ((d)->typec)
+#define dcp_has_panel(d) ((d)->panel)
+#define dcp_v27_set_cm_mode(d,m) (assert(!(m)), cm_calls++, cm_result)
+#define dev_warn(...)
+#define dev_err(...)
+#define dev_info(...)
 enum reply { OK, REFUSE, EMPTY, UNSENT, LATE, UNWRITTEN };
 static enum reply replies[2];
 static unsigned digital, params, completed, freed;
@@ -2726,6 +2746,8 @@ static int dcp_push_context(struct apple_dcp *d, int ctx, int *method, u32 len, 
         struct dcp_set_parameter_dcp *p = in;
         assert(len == 40 && p->param == 15 && p->count == 3 && ++params == 1);
     }
+    if (replace_at == which)
+        d->typec_generation++;
     if (reply == UNSENT)
         return -EBUSY;
     if (reply == LATE) {
@@ -2748,6 +2770,21 @@ static int iomfb_queue(struct apple_dcp *d, struct iomfb_transaction *tx)
     return 0;
 }
 ''' + select + r'''
+static int hdmi_pq(struct apple_dcp *dcp, bool paired)
+{
+    int ret;
+    cm_calls = 0;
+    dcp->pq_cm_mode0 = false;
+''' + dither + r'''
+    return 0;
+}
+#define release_wait_cookie(k) assert(!(k)->n)
+static int h17p_result(struct apple_dcp *dcp, bool replied, u32 status)
+{
+    struct { bool replied; u32 status; struct kref refcount; } w = {replied, status, {1}}, *cookie = &w;
+''' + h17p + r'''
+    return 0;
+}
 static int select_mode(struct apple_dcp *dcp, bool vrr, bool keep_mode)
 {
     struct { bool vrr; u32 min_vrr; } timing = {true, 24U << 16}, *mode = &timing;
@@ -2794,6 +2831,11 @@ int main(void)
     d.connector_type = DRM_MODE_CONNECTOR_USB;
     replies[0] = OK;
     assert(!select_mode(&d, true, false) && params == 1 && digital == 1 && d.vrr_enabled);
+    for (replace_at = 0; replace_at <= 1; replace_at++) {
+        assert(select_mode(&d, false, false) == -ESTALE);
+        assert(digital == replace_at && completed == 1 && freed == 1);
+    }
+    replace_at = -1;
     reject = true;
     assert(select_mode(&d, true, false) == -EBUSY && freed == 1 && !completed);
     assert(!select_mode(&d, false, true) && !digital && !params);
@@ -2802,6 +2844,25 @@ int main(void)
     inherit = false;
     peer = -EINVAL;
     assert(select_mode(&d, true, false) == -EINVAL && !digital && !params);
+    d.hw.iomfb_method_profile = DCP_IOMFB_METHODS_H17P_EXTERNAL;
+    assert(h17p_result(&d, false, 0) == -EIO);
+    assert(!h17p_result(&d, true, 1));
+    d.fw_compat = DCP_FIRMWARE_V_27_0;
+    d.output_pq = true;
+    assert(!hdmi_pq(&d, false) && !cm_calls);
+    dcp_methods[0].tag[0] = 'A';
+    d.panel = true;
+    assert(!hdmi_pq(&d, false) && !cm_calls);
+    d.panel = false;
+    d.typec = true;
+    assert(!hdmi_pq(&d, false) && !cm_calls);
+    d.typec = false;
+    assert(!hdmi_pq(&d, true) && !cm_calls);
+    assert(!hdmi_pq(&d, false) && cm_calls == 1 && d.pq_cm_mode0);
+    cm_result = -EIO;
+    assert(hdmi_pq(&d, false) == -EIO && !d.pq_cm_mode0);
+    cm_result = -EOPNOTSUPP;
+    assert(!hdmi_pq(&d, false) && !d.pq_cm_mode0);
     return 0;
 }
 '''

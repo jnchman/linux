@@ -3229,6 +3229,7 @@ struct iomfb_v27_selection {
 	struct completion done;
 	struct kref ref;
 	struct dcp_set_digital_out_mode_req mode;
+	u64 generation;
 	u32 minimum;
 	int result;
 	bool adaptive;
@@ -3266,14 +3267,23 @@ static void iomfb_selection_done(struct apple_dcp *dcp, void *out, void *cookie)
 	iomfb_selection_finish(dcp, cookie, ret);
 }
 
+static bool iomfb_selection_current(struct apple_dcp *dcp, struct iomfb_v27_selection *sel)
+{
+	if (sel->generation != READ_ONCE(dcp->typec_generation))
+		iomfb_selection_finish(dcp, sel, -ESTALE);
+	else if (READ_ONCE(sel->expired))
+		iomfb_selection_finish(dcp, sel, -ETIMEDOUT);
+	else
+		return true;
+	return false;
+}
+
 static void iomfb_selection_send(struct apple_dcp *dcp, struct iomfb_v27_selection *sel)
 {
 	int ret;
 
-	if (READ_ONCE(sel->expired)) {
-		iomfb_selection_finish(dcp, sel, -ETIMEDOUT);
+	if (!iomfb_selection_current(dcp, sel))
 		return;
-	}
 	ret = dcp_push_context(dcp, dcp_call_context(dcp, false),
 			       &dcp->v27_methods[dcpep_set_digital_out_mode],
 			       sizeof(sel->mode), sizeof(u32), &sel->mode,
@@ -3313,10 +3323,12 @@ static void iomfb_selection_start(struct apple_dcp *dcp, struct iomfb_transactio
 	};
 	int ret;
 
-	if (!sel->adaptive || READ_ONCE(sel->expired)) {
+	if (!sel->adaptive) {
 		iomfb_selection_send(dcp, sel);
 		return;
 	}
+	if (!iomfb_selection_current(dcp, sel))
+		return;
 	ret = dcp_push_context(dcp, dcp_call_context(dcp, false),
 			       &dcp->v27_methods[dcpep_set_parameter_dcp],
 			       sizeof(param), sizeof(u32), &param, iomfb_adaptive_done, sel, true);
@@ -3334,6 +3346,7 @@ int iomfb_v27_select_mode(struct apple_dcp *dcp, bool adaptive, u32 minimum, boo
 		return -ENOMEM;
 	sel->transaction.start = iomfb_selection_start;
 	sel->transaction.release = iomfb_selection_release;
+	sel->generation = READ_ONCE(dcp->typec_generation);
 	sel->mode = dcp->mode;
 	sel->armed = dcp->vrr_enabled || dcp->vrr_floor.uncertain;
 	/* A clamshell pipe may still remember the last external floor. */
@@ -3355,7 +3368,7 @@ int iomfb_v27_select_mode(struct apple_dcp *dcp, bool adaptive, u32 minimum, boo
 		WRITE_ONCE(sel->expired, true);
 		ret = -ETIMEDOUT;
 	} else {
-		ret = sel->result;
+		ret = sel->generation == READ_ONCE(dcp->typec_generation) ? sel->result : -ESTALE;
 		if (!ret)
 			*vrr = sel->minimum != 0;
 	}

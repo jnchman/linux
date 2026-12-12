@@ -3,7 +3,7 @@
 """Internal panel policy and real TimingElements parser, without hardware."""
 import copy
 import struct
-from common import block
+from common import block, source_defines
 import rate
 
 
@@ -1187,6 +1187,117 @@ int main(void) {
     return 0;
 }
 '''
+
+
+def hdmi_converter(root):
+    """Queue an IRQ_HPD or another HBR3 training window during a sink RPC."""
+    source = (root / 'drivers/gpu/drm/apple/dcp-hdmi.c').read_text()
+    defines = '\n'.join(source_defines(source))
+    functions = '\n'.join(block(source, key) for key in (
+        'static bool dcp_hdmi_early(', 'static bool dcp_hdmi_link_up(',
+        'static int dcp_hdmi_sink_irq(', 'static void dcp_hdmi_work(',
+        'void dcp_hdmi_link_configured('))
+    return defines + r"""
+#include <assert.h>
+#include <errno.h>
+#include <stdbool.h>
+#include <stddef.h>
+typedef unsigned int u32;
+#define LINK_RATE_HBR3 30
+#define DCP_FIRMWARE_V_26_6_DESKTOP 26
+#define READ_ONCE(x) (x)
+#define WRITE_ONCE(x,y) ((x)=(y))
+#define atomic_xchg(x,y) __atomic_exchange_n(x,y,__ATOMIC_RELAXED)
+#define cmpxchg(p,v,n) do { if (*(p)==(v)) *(p)=(n); } while (0)
+#define dev_dbg(...) ((void)0)
+#define dev_info(...) ((void)0)
+#define dev_warn_ratelimited(...) ((void)0)
+#define container_of(p,t,m) ((t *)((char *)(p) - offsetof(t,m)))
+#define to_delayed_work(w) (w)
+#define time_before(a,b) ((long)((a)-(b)) < 0)
+#define msecs_to_jiffies(x) (x)
+#define dcp_hdmi_port_attached(d) true
+struct work_struct { int delay; };
+struct apple_connector { bool connected; };
+struct apple_epic_service { int unused; };
+struct dcp_hdmi {
+    struct apple_dcp *dcp;
+    struct work_struct work;
+    int pulses;
+    unsigned long poll_until;
+    bool unsupported, announced;
+};
+struct apple_dcp {
+    struct apple_connector *connector;
+    struct dcp_hdmi *hdmi;
+    bool active, active_typec_route, crashed;
+    int fw_compat;
+    struct { bool enabled, connected; struct apple_epic_service *service; } dptxport[1];
+};
+static unsigned long jiffies = 10;
+static struct dcp_hdmi hdmi = { .work.delay = -1 };
+static int inject, calls, status;
+#define mod_delayed_work(q,w,d) ((w)->delay=(d))
+#define queue_delayed_work(q,w,d) do { if ((w)->delay < 0) (w)->delay=(d); } while (0)
+void dcp_hdmi_link_configured(struct apple_dcp *dcp, u32 rate);
+static int afk_service_call(struct apple_epic_service *s, int group, int cmd,
+                            void *tx, int n, int pad, void *rx, int m, int tail)
+{
+    assert(s && group == 8 && cmd == 9 && pad == 16 && tail == 16);
+    calls++;
+    if (inject == 1) {
+        hdmi.pulses++;
+        mod_delayed_work(NULL, &hdmi.work, 0);
+    } else if (inject == 2) {
+        dcp_hdmi_link_configured(hdmi.dcp, LINK_RATE_HBR3);
+    }
+    return status;
+}
+""" + functions + r"""
+static void run(int event, int next)
+{
+    inject = event;
+    hdmi.work.delay = -1;
+    dcp_hdmi_work(&hdmi.work);
+    assert(hdmi.work.delay == next);
+}
+
+int main(void)
+{
+    struct apple_epic_service service;
+    struct apple_dcp dcp = { .hdmi = &hdmi, .dptxport = {{true, true, &service}} };
+
+    hdmi.dcp = &dcp;
+    dcp_hdmi_link_configured(&dcp, 20);
+    run(0, -1);
+    assert(!calls);
+    dcp_hdmi_link_configured(&dcp, LINK_RATE_HBR3);
+    assert(hdmi.work.delay == 0 && hdmi.poll_until == 10010);
+    run(0, 100);
+    run(1, 0);
+    assert(hdmi.pulses == 1);
+    run(0, 100);
+    assert(!hdmi.pulses && calls == 3);
+    jiffies++;
+    run(2, 0);
+    assert(hdmi.poll_until == 10011);
+    dcp.active_typec_route = true;
+    run(0, 100);
+    assert(calls == 4);
+    dcp.active_typec_route = false;
+    jiffies = hdmi.poll_until;
+    run(0, -1);
+    assert(calls == 4);
+    hdmi.pulses++;
+    run(0, -1);
+    assert(calls == 5);
+    status = -EINVAL;
+    dcp_hdmi_link_configured(&dcp, LINK_RATE_HBR3);
+    run(0, -1);
+    assert(hdmi.unsupported && !hdmi.poll_until && calls == 6);
+    return 0;
+}
+"""
 
 
 def hdr_metadata(root):

@@ -2123,7 +2123,8 @@ static void iomfb_v27_blm_swapped(struct apple_dcp *dcp, void *data, void *cooki
 
 	spin_lock_irqsave(&dcp->v27_idle_lock, flags);
 	if (!resp || resp->ret) {
-		dcp->v27_blm_rem = 0;
+		if (tx->gen == dcp->v27_idle_gen)
+			dcp->v27_blm_rem = 0;
 		if (dcp->v27_blm_swap_pending) {
 			dcp->v27_idle_swap_pending = false;
 			dcp->v27_blm_swap_pending = false;
@@ -2139,6 +2140,11 @@ static void iomfb_v27_blm_swapped(struct apple_dcp *dcp, void *data, void *cooki
 		return;
 	}
 	dcp->v27_blm_swaps++;
+	/* A replacement frame or a brightness kick owns its entire new budget. */
+	if (tx->gen != dcp->v27_idle_gen) {
+		spin_unlock_irqrestore(&dcp->v27_idle_lock, flags);
+		return;
+	}
 	if (dcp->v27_blm_rem)
 		dcp->v27_blm_rem--;
 	dcp->v27_blm_next = jiffies + msecs_to_jiffies(iomfb_v27_blm_step_ms(dcp));
@@ -2159,7 +2165,8 @@ static void iomfb_v27_blm_swap_started(struct apple_dcp *dcp, void *data, void *
 
 	if (!resp || resp->ret) {
 		spin_lock_irqsave(&dcp->v27_idle_lock, flags);
-		dcp->v27_blm_rem = 0;
+		if (tx->gen == dcp->v27_idle_gen)
+			dcp->v27_blm_rem = 0;
 		spin_unlock_irqrestore(&dcp->v27_idle_lock, flags);
 		dev_warn_ratelimited(dcp->dev, "v27 BLM settle swap_start rejected: %u\n",
 				     resp ? resp->ret : ~0U);
@@ -2248,7 +2255,8 @@ static void iomfb_v27_blm_swap_started(struct apple_dcp *dcp, void *data, void *
 		dcp->v27_idle_swap_pending = false;
 		dcp->v27_blm_swap_pending = false;
 		dcp->v27_idle_swap_id = 0;
-		dcp->v27_blm_rem = 0;
+		if (tx->gen == dcp->v27_idle_gen)
+			dcp->v27_blm_rem = 0;
 		old_inflight = dcp->v27_blm_inflight_fb;
 		dcp->v27_blm_inflight_fb = NULL;
 		spin_unlock_irqrestore(&dcp->v27_idle_lock, flags);
@@ -2286,7 +2294,8 @@ static void iomfb_v27_blm_send_swap_start(struct apple_dcp *dcp,
 			       true);
 	if (ret) {
 		spin_lock_irqsave(&dcp->v27_idle_lock, flags);
-		dcp->v27_blm_rem = 0;
+		if (tx->gen == dcp->v27_idle_gen)
+			dcp->v27_blm_rem = 0;
 		spin_unlock_irqrestore(&dcp->v27_idle_lock, flags);
 		dev_warn_ratelimited(dcp->dev, "v27 BLM settle swap_start send failed: %d\n",
 				     ret);
@@ -2749,7 +2758,8 @@ void iomfb_v27_idle_cache_work(struct work_struct *work)
 		ret = iomfb_queue(dcp, &tx->transaction);
 		if (ret) {
 			spin_lock_irqsave(&dcp->v27_idle_lock, flags);
-			dcp->v27_blm_rem = 0;
+			if (gen == dcp->v27_idle_gen)
+				dcp->v27_blm_rem = 0;
 			spin_unlock_irqrestore(&dcp->v27_idle_lock, flags);
 			iomfb_v27_idle_tx_release(&tx->transaction);
 		}

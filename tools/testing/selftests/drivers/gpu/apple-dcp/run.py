@@ -70,6 +70,7 @@ def main():
         ('lifecycle', 'desktop-unknown-modeset-recovery', desktop.modeset_unknown, ((),), ()),
         ('display', 'panel-backlight-ramp', display.backlight, ((),), ()),
         ('display', 'v27-edr-blank-restart', display.edr_blank_restart, ((),), ()),
+        ('display', 'v27-mini-led-settle', display.mini_led_settle, ((),), ()),
         ('display', 'panel-dac-words', display.dac_words, ((),), ()),
         ('display', 'panel-takeover-registration', desktop.brightness_takeover, ((),), ()),
         ('display', 'panel-brightness-commit', display.brightness_commit, ((),), ()),

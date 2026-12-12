@@ -1942,3 +1942,129 @@ int main(void)
     return 0;
 }
 '''
+
+
+def mini_led_settle(root):
+    """Exercise the standing-frame references, generation and replay budget."""
+    apple = root / 'drivers/gpu/drm/apple'
+    source = (apple / 'iomfb.c').read_text()
+    header = (apple / 'dcp-internal.h').read_text()
+    return r'''
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stddef.h>
+typedef uint32_t u32;
+typedef uint64_t u64, dma_addr_t;
+struct work_struct { int unused; };
+struct drm_framebuffer { int pins; };
+static unsigned kicks;
+#define container_of(p,t,m) ((t *)((char *)(p) - offsetof(t,m)))
+#define to_delayed_work(p) (p)
+#define iomfb_backlight_kick(d) (++kicks)
+struct dcp_rect { int unused; };
+struct dcp_surface { int unused; };
+struct iomfb_v27_idle_tx { u64 gen; bool requeue; };
+struct dcp_swap_submit_resp_v27 { u32 ret; };
+struct apple_dcp {
+    struct { struct work_struct edr_tick; } iomfb;
+    unsigned fw_compat, boot_rate;
+    bool main_display, output_edr, edr_hm, edr_ramping;
+    struct { bool v27_idle_cache; } hw;
+    struct { bool has_mini_led; } panel;
+    bool v27_blm_edr, v27_idle_closed, v27_blm_pending_valid, v27_blm_valid;
+    bool v27_idle_pending_valid, v27_idle_template_valid, v27_idle_unavailable;
+    bool v27_idle_swap_pending, v27_blm_swap_pending;
+    u64 v27_idle_gen, v27_blm_pending_iova, v27_blm_iova;
+    unsigned v27_blm_rem, v27_blm_hz, v27_blm_pending_hz, v27_blm_swaps, v27_idle_swap_id;
+    unsigned long v27_idle_deadline, v27_blm_next;
+    struct drm_framebuffer *v27_blm_pending_fb, *v27_blm_fb, *v27_blm_inflight_fb;
+    struct dcp_surface v27_blm_pending_surf, v27_blm_surf;
+    struct dcp_rect v27_blm_pending_src, v27_blm_pending_dst, v27_blm_src_rect, v27_blm_dst_rect;
+};
+static unsigned long jiffies, due;
+#define DCP_FIRMWARE_V_27_0 27
+#define dcp_has_panel(d) true
+#define READ_ONCE(x) (x)
+#define WRITE_ONCE(x,y) ((x)=(y))
+#define msecs_to_jiffies(x) (x)
+#define max_t(t,a,b) ((a)>(b)?(a):(b))
+#define DIV_ROUND_UP(a,b) (((a)+(b)-1)/(b))
+#define time_before(a,b) ((a)<(b))
+#define mod_delayed_work(w,q,t) (due = jiffies+(t))
+#define cancel_delayed_work(w) (due=0)
+#define cancel_delayed_work_sync(w) (due=0)
+#define iomfb_v27_idle_surface_span(s,n) true
+#define drm_framebuffer_get(f) (++(f)->pins)
+#define drm_framebuffer_put(f) assert(--(f)->pins>=0)
+#define spin_lock_irqsave(l,f) ((f)=0)
+#define spin_unlock_irqrestore(l,f) ((void)(f))
+#define mutex_lock(l)
+#define mutex_unlock(l)
+#define dev_warn_ratelimited(...)
+#define iomfb_uses_queue(d) false
+''' + '\n'.join(line for line in (header + '\n' + source).splitlines()
+               if line.startswith(('#define DCP_V27_PCC_STABILITY_THRESHOLD',
+                                   '#define DCP_V27_IDLE_CACHE_DELAY_MS'))) + '\n' + '\n'.join(
+        block(header, 'static inline bool ' + name + '(') for name in (
+            'dcp_v27_idle_cache_supported', 'dcp_v27_blm_settle_supported')) + '\n'.join(
+        block(source, marker) for marker in (
+            'static void iomfb_edr_tick(', 'static unsigned int iomfb_v27_blm_step_ms(', 'void iomfb_v27_blm_on_present(',
+            'void iomfb_v27_blm_on_displayed(', 'void iomfb_v27_blm_kick(',
+            'void iomfb_v27_idle_cache_cancel(', 'bool iomfb_v27_idle_cache_swap_complete(',
+            'static void iomfb_v27_blm_swapped(')) + r'''
+static void frame(struct apple_dcp *d, struct drm_framebuffer *fb)
+{
+    struct dcp_rect rect = {};
+    struct dcp_surface surf = {};
+    iomfb_v27_blm_on_present(d, fb, 1, &surf, &rect, &rect, 120, true);
+    assert(fb->pins == 1 && d->v27_blm_pending_fb == fb);
+    iomfb_v27_blm_on_displayed(d);
+}
+int main(void)
+{
+    struct apple_dcp d = {.fw_compat = 27, .main_display = true, .panel.has_mini_led = true};
+    struct drm_framebuffer a = {}, b = {};
+    struct dcp_swap_submit_resp_v27 ok = {};
+    struct iomfb_v27_idle_tx tx = {};
+    assert(!dcp_v27_idle_cache_supported(&d) && dcp_v27_blm_settle_supported(&d));
+    d.edr_ramping = true;
+    iomfb_edr_tick(&d.iomfb.edr_tick);
+    d.edr_ramping = false;
+    iomfb_edr_tick(&d.iomfb.edr_tick);
+    assert(kicks == 1);
+    frame(&d, &a);
+    assert(d.v27_blm_rem == 9 && due == 1000 && a.pins == 1);
+    for (unsigned i = 1; i <= 9; i++) {
+        jiffies = due;
+        due = 0;
+        tx.gen = d.v27_idle_gen;
+        d.v27_idle_swap_pending = d.v27_blm_swap_pending = true;
+        d.v27_idle_swap_id = i;
+        d.v27_blm_inflight_fb = &a;
+        drm_framebuffer_get(&a);
+        iomfb_v27_blm_swapped(&d, &ok, &tx);
+        assert(d.v27_blm_rem == 9-i && d.v27_blm_swaps == i);
+        assert(iomfb_v27_idle_cache_swap_complete(&d, i) && a.pins == 1);
+        assert(!iomfb_v27_idle_cache_swap_complete(&d, i));
+        assert(due == (i == 9 ? 0 : jiffies + 9));
+    }
+    iomfb_v27_blm_kick(&d);
+    assert(d.v27_blm_rem == 9);
+    tx.gen = d.v27_idle_gen;
+    frame(&d, &b);
+    assert(!a.pins && b.pins == 1);
+    iomfb_v27_blm_swapped(&d, &ok, &tx);
+    assert(d.v27_blm_rem == 9);
+    iomfb_v27_blm_swapped(&d, NULL, &tx);
+    assert(d.v27_blm_rem == 9);
+    iomfb_v27_idle_cache_cancel(&d);
+    assert(!a.pins && !b.pins && !due && d.v27_idle_closed);
+    d.output_edr = d.v27_blm_edr = true;
+    frame(&d, &a);
+    assert(!d.v27_blm_rem && !due);
+    iomfb_v27_idle_cache_cancel(&d);
+    assert(!a.pins && !b.pins);
+    return 0;
+}
+'''

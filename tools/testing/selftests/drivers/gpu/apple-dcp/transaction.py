@@ -271,6 +271,7 @@ static int late_finish_error(struct typec_mux_dev *m,struct typec_mux_state *s) 
     check('altmode-safe-skips-quiescence',actual,(('altmode',),))
     check('connected-irq-hpd-to-firmware',actual,(('irq',),))
     check('never-activated-tunnel-idle-unselected',actual,(('tunnel-idle',),))
+    check('v27-dock-replug-generation', dock_replug(ROOT, actual))
 
     # Exact production dcp_dptx_sink_irq(): passed-through, reconnect fallback,
     # disconnect-error stop, and no-link/unavailable guards.
@@ -651,3 +652,85 @@ int main(void) {
 }
 """
     return unit
+
+
+def dock_replug(root, actual):
+    """Exercise release with the actual route, connector and binding retirement."""
+    apple = root / 'drivers/gpu/drm/apple'
+    source = (apple / 'dcp-fabric.c').read_text()
+    session = (apple / 'dcp-fabric-session.h').read_text()
+    session = session.replace('static inline ', 'static inline __attribute__((unused)) ')
+    unit = actual.replace('int main(int argc,char **argv)', 'int safe_main(int argc,char **argv)')
+    unit = unit.replace('int tb_lock;', 'int typec_reconnect_wq, tb_lock;')
+    unit = unit.replace('bool sleep_held,sleep_withdrawn;',
+                        'bool sleep_held,sleep_withdrawn,split_dcp,secondary_owner;')
+    unit = unit.replace(block(unit, 'static int dcp_dptx_disconnect_oob('), r'''
+static int dcp_dptx_disconnect_oob(void *dev, u32 index)
+{
+    assert(!index && display.active_typec_route == &route && route.tunnel_generation);
+    stops++;
+    if (power_error)
+        return power_error;
+    display.typec_generation++;
+    display.typec_cable_connected = false;
+    connector.connected = false;
+    return 0;
+}
+''')
+    unit += r'''
+typedef long long ktime_t, s64;
+#define DCP_FIRMWARE_V_27_0 27
+#define ktime_get() 1
+#define ktime_ms_delta(a,b) ((a)-(b))
+''' + '\n'.join(line for line in session.splitlines() if not line.startswith('#include')) + '\n'
+    unit += '\n'.join(block(source, marker) for marker in (
+        'static struct apple_dcp_typec_route **\ndcp_tb_slot(',
+        'static bool dcp_typec_port_owned(', 'static void dcp_tb_binding_retire(',
+        'static void dcp_tb_clear_owner_locked(', 'int dcp_fabric_sleep_release('))
+    return unit + r'''
+int main(void)
+{
+    for (unsigned parked = 0; parked < 2; parked++) {
+        struct cd321x c;
+        struct dcp_fabric_session a = {7, 10}, b = {8, 11};
+        s64 ms[2];
+
+        initial(&c);
+        display.external = false;
+        display.fw_compat = DCP_FIRMWARE_V_27_0;
+        display.typec_generation = a.generation;
+        display.tb_generation = route.tunnel_generation = a.cookie;
+        display.dptx_tunnel = route.tunnel = true;
+        display.modes_admitted = true;
+        route.sleep_parked = parked;
+        display.tb_event_route = &route;
+        display.tb_event_generation = a.cookie;
+        display.tb_events = 1;
+        assert(dcp_fabric_sleep_release(&display, ms) == -EBUSY);
+        assert(!stops && display.typec_cable_connected && route.selected);
+        display.dptxport[0].connected = false;
+        power_error = -EIO;
+        assert(dcp_fabric_sleep_release(&display, ms) == -EIO);
+        assert(stops == 1 && route.tunnel_generation == a.cookie && port.owner == &route);
+        assert(display.modes_admitted && display.tb_events);
+        power_error = 0;
+        assert(dcp_fabric_sleep_release(&display, ms) == 1);
+        assert(stops == 2 && !display.typec_cable_connected && !connector.connected);
+        assert(!port.owner && !port.hpd && !route.selected && !display.active_typec_route);
+        assert(!display.modes_admitted && !display.tb_events && !display.tb_event_route);
+        assert(!display.tb_generation && !route.tunnel_generation && !port.applied_valid);
+        assert(dcp_fabric_sleep_release(&display, ms) == 0 && stops == 2);
+
+        /* A new lease needs no fresh HPD edge. Old callbacks cannot use it. */
+        assert(!dcp_fabric_binding_request(display.tb_generation, b.cookie, true, false));
+        display.tb_generation = route.tunnel_generation = b.cookie;
+        display.typec_cable_connected = true;
+        assert(display.typec_generation == b.generation);
+        assert(dcp_fabric_binding_request(b.cookie, a.cookie, false, false) == -ESTALE);
+        assert(!dcp_fabric_callback_valid(route.tunnel_generation, a.cookie));
+        assert(!dcp_fabric_session_valid(a, b, true, false));
+        assert(dcp_fabric_session_valid(b, b, true, false));
+    }
+    return 0;
+}
+'''

@@ -5882,7 +5882,7 @@ void dcp_typec_route_unpark(struct apple_dcp *dcp)
  * as an unplugged one is (the display and its link, HPD toward the firmware, the DP PHY and
  * the crossbar output) and the port is held unrouted. The port controller applies the port's
  * state again after the wake, and the display comes back as a newly plugged one, on the
- * pipeline it had if that is free. A tunnelled display is not released here.
+ * pipeline it had if that is free. A live tunnel still refuses the sleep.
  *
  * Returns 1 if a display was released, 0 if the pipeline drove none, or an error with the
  * port not held. @ms: how long the display's release and the port's took.
@@ -5916,6 +5916,14 @@ int dcp_fabric_sleep_release(struct apple_dcp *dcp, s64 ms[2])
 		slot = dcp_tb_slot(port, dpin);
 		if (*slot != route)
 			return -EBUSY;
+		/* DPMS can leave the cable attached after releasing the link. */
+		if (READ_ONCE(dcp->typec_cable_connected)) {
+			start = ktime_get();
+			ret = dcp_dptx_disconnect_oob(to_platform_device(dcp->dev), 0);
+			ms[0] = ktime_ms_delta(ktime_get(), start);
+			if (ret)
+				return ret;
+		}
 		dcp_tb_binding_retire(dcp, route);
 		start = ktime_get();
 		ret = dcp_typec_route_deactivate(route);

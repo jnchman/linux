@@ -589,7 +589,58 @@ static void topology_rgb8_only_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, apple_typec_port_rgb8_only(all, 3, NULL, plain_only));
 }
 
+static void topology_tunnel_sleep_test(struct kunit *test)
+{
+	struct dcp_topology_test *t = topology_init(test);
+	struct apple_dcp *dcp = &t->dcp[0];
+	unsigned int i;
+	s64 ms[2];
+
+	mutex_init(&dcp->hpd_mutex);
+	mutex_init(&dcp->iomfb.lock);
+	spin_lock_init(&dcp->relink_lock);
+	init_completion(&dcp->typec_iomfb_hpd_ready);
+	init_completion(&dcp->dptxport[0].linkcfg_completion);
+	INIT_DELAYED_WORK(&dcp->typec_dropped_wq, topology_noop);
+	INIT_DELAYED_WORK(&dcp->typec_reconnect_wq, topology_noop);
+	INIT_DELAYED_WORK(&dcp->placeholder_edid_wq, topology_noop);
+	dcp->fw_compat = DCP_FIRMWARE_V_27_0;
+	for (i = 0; i < ARRAY_SIZE(t->port); i++) {
+		struct apple_dcp_typec_route *route = &t->route[i][0];
+		struct apple_dcp_typec_port *port = route->port;
+
+		dcp->active_typec_route = route;
+		dcp->typec_cable_connected = true;
+		dcp->modes_admitted = true;
+		dcp->dptx_tunnel = true;
+		dcp->tb_generation = i + 1;
+		route->tunnel_generation = dcp->tb_generation;
+		route->tunnel = true;
+		route->selected = true;
+		route->sleep_parked = true;
+		port->owner = route;
+		port->hpd = true;
+
+		dcp->dptxport[0].connected = true;
+		KUNIT_EXPECT_EQ(test, dcp_fabric_sleep_release(dcp, ms), -EBUSY);
+		KUNIT_EXPECT_TRUE(test, dcp->typec_cable_connected);
+		KUNIT_EXPECT_PTR_EQ(test, port->owner, route);
+		dcp->dptxport[0].connected = false;
+		KUNIT_ASSERT_EQ(test, dcp_fabric_sleep_release(dcp, ms), 1);
+		KUNIT_EXPECT_FALSE(test, dcp->typec_cable_connected);
+		KUNIT_EXPECT_FALSE(test, dcp->modes_admitted);
+		KUNIT_EXPECT_EQ(test, dcp->typec_unplugs, i + 1);
+		KUNIT_EXPECT_EQ(test, route->tunnel_generation, 0ULL);
+		KUNIT_EXPECT_PTR_EQ(test, dcp->active_typec_route, NULL);
+		KUNIT_EXPECT_PTR_EQ(test, port->owner, NULL);
+		KUNIT_EXPECT_FALSE(test, port->hpd);
+		KUNIT_EXPECT_EQ(test, dcp_fabric_sleep_release(dcp, ms), 0);
+		KUNIT_EXPECT_EQ(test, dcp->typec_unplugs, i + 1);
+	}
+}
+
 static struct kunit_case dcp_topology_cases[] = {
+	KUNIT_CASE(topology_tunnel_sleep_test),
 	KUNIT_CASE(topology_pipeline_identity_test),
 	KUNIT_CASE(topology_adopt_release_test),
 	KUNIT_CASE(topology_unbind_test),

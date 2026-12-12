@@ -996,6 +996,10 @@ static void apple_isp_pm_restart(struct apple_isp *isp)
  * again only after the ANE's PM_POST_SUSPEND (pm_post_nb.priority -1): until
  * then the ANE refuses a new endpoint.
  *
+ * A cold ANE also uses this sequence for hibernation and restore. The
+ * device resume callback defers a peer restart to the post notifier for
+ * all three transitions, including a thaw after a failed image attempt.
+ *
  * A notifier that refuses the sleep gets the post event sent only to the
  * notifiers before it (pm_notifier_call_chain_robust()). When that refusal
  * came before pm_post_nb, this one restarts the stream. A slept ANE gets its
@@ -1010,13 +1014,15 @@ static int apple_isp_pm_notify(struct notifier_block *nb, unsigned long event,
 
 	switch (event) {
 	case PM_SUSPEND_PREPARE:
+	case PM_HIBERNATION_PREPARE:
+	case PM_RESTORE_PREPARE:
 		if (READ_ONCE(isp->ane))
 			apple_isp_video_suspend(isp);
-		fallthrough;
-	case PM_HIBERNATION_PREPARE:
 		apple_isp_firmware_flush(isp);
 		break;
 	case PM_POST_SUSPEND:
+	case PM_POST_HIBERNATION:
+	case PM_POST_RESTORE:
 		if (!isp->pm_post_armed)
 			apple_isp_pm_restart(isp);
 		break;
@@ -1031,9 +1037,13 @@ static int apple_isp_pm_post_notify(struct notifier_block *nb, unsigned long eve
 
 	switch (event) {
 	case PM_SUSPEND_PREPARE:
+	case PM_HIBERNATION_PREPARE:
+	case PM_RESTORE_PREPARE:
 		isp->pm_post_armed = true;
 		break;
 	case PM_POST_SUSPEND:
+	case PM_POST_HIBERNATION:
+	case PM_POST_RESTORE:
 		isp->pm_post_armed = false;
 		apple_isp_pm_restart(isp);
 		break;

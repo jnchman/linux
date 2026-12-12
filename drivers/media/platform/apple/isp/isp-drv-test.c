@@ -391,47 +391,45 @@ static void isp_test_pm_restart(struct apple_isp *isp)
 }
 
 /*
- * A refused system sleep sends PM_POST_SUSPEND only to the notifiers before
- * the one that refused (pm_notifier_call_chain_robust()). Replay the ISP's
- * two notifiers, before (priority 1) and after (priority -1) the ANE's, for
- * a sleep that went through and for refusals before and after the late one:
- * the stream a prepare stopped restarts exactly once in each.
+ * On refusal between the ISP notifiers, only the early one receives the
+ * rollback. Once the late notifier has run it owns the restart, even when
+ * a later notifier refuses the transition.
  */
 static void isp_test_pm_refused_sleep(struct kunit *test)
 {
 	static const struct apple_isp_hw hw = {};
-	struct apple_isp *isp = kunit_kzalloc(test, sizeof(*isp), GFP_KERNEL);
 	static const struct {
-		const char *name;
-		/* +1/-1: that notifier gets prepare or post, in chain order. */
-		int prepare[2], post[2];
-	} runs[] = {
-		{ "sleep", { 1, -1 }, { 1, -1 } },
-		{ "refused between the two", { 1, 0 }, { 1, 0 } },
-		{ "refused after the late one", { 1, -1 }, { 1, -1 } },
+		unsigned long prepare, post;
+	} events[] = {
+		{ PM_SUSPEND_PREPARE, PM_POST_SUSPEND },
+		{ PM_HIBERNATION_PREPARE, PM_POST_HIBERNATION },
+		{ PM_RESTORE_PREPARE, PM_POST_RESTORE },
 	};
+	struct apple_isp *isp = kunit_kzalloc(test, sizeof(*isp), GFP_KERNEL);
 
 	KUNIT_ASSERT_NOT_NULL(test, isp);
 	isp->hw = &hw;
 	apple_isp_firmware_init(isp);
 	kunit_activate_static_stub(test, apple_isp_pm_restart, isp_test_pm_restart);
-	for (unsigned int r = 0; r < ARRAY_SIZE(runs); r++) {
+	for (unsigned int i = 0; i < ARRAY_SIZE(events); i++) {
+		unsigned long prepare = events[i].prepare;
+		unsigned long post = events[i].post;
+
 		isp_test_restarts = 0;
-		for (unsigned int i = 0; i < 2; i++) {
-			if (runs[r].prepare[i] > 0)
-				apple_isp_pm_notify(&isp->pm_nb, PM_SUSPEND_PREPARE, NULL);
-			else if (runs[r].prepare[i] < 0)
-				apple_isp_pm_post_notify(&isp->pm_post_nb,
-							 PM_SUSPEND_PREPARE, NULL);
-		}
-		for (unsigned int i = 0; i < 2; i++) {
-			if (runs[r].post[i] > 0)
-				apple_isp_pm_notify(&isp->pm_nb, PM_POST_SUSPEND, NULL);
-			else if (runs[r].post[i] < 0)
-				apple_isp_pm_post_notify(&isp->pm_post_nb, PM_POST_SUSPEND, NULL);
-		}
-		KUNIT_EXPECT_EQ_MSG(test, isp_test_restarts, 1, "%s", runs[r].name);
-		KUNIT_EXPECT_FALSE_MSG(test, isp->pm_post_armed, "%s", runs[r].name);
+		apple_isp_pm_notify(&isp->pm_nb, prepare, NULL);
+		apple_isp_pm_notify(&isp->pm_nb, post, NULL);
+		KUNIT_EXPECT_EQ(test, isp_test_restarts, 1);
+		KUNIT_EXPECT_FALSE(test, isp->pm_post_armed);
+
+		isp_test_restarts = 0;
+		apple_isp_pm_notify(&isp->pm_nb, prepare, NULL);
+		apple_isp_pm_post_notify(&isp->pm_post_nb, prepare, NULL);
+		KUNIT_EXPECT_TRUE(test, isp->pm_post_armed);
+		apple_isp_pm_notify(&isp->pm_nb, post, NULL);
+		KUNIT_EXPECT_EQ(test, isp_test_restarts, 0);
+		apple_isp_pm_post_notify(&isp->pm_post_nb, post, NULL);
+		KUNIT_EXPECT_EQ(test, isp_test_restarts, 1);
+		KUNIT_EXPECT_FALSE(test, isp->pm_post_armed);
 	}
 }
 

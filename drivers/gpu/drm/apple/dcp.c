@@ -7462,11 +7462,17 @@ void dcp_typec_fw_hotplug(struct apple_dcp *dcp, bool connected)
  * (dcp_crtc_atomic_modeset()). Both the mux's and the firmware's unplugs are
  * counted from here.
  */
+void dcp_typec_claim_locked(struct apple_dcp *dcp, u32 fw_unplugs)
+{
+	lockdep_assert_held(&dcp->hpd_mutex);
+	dcp->crtc_unplugs = dcp->typec_unplugs;
+	WRITE_ONCE(dcp->crtc_fw_unplugs, fw_unplugs);
+}
+
 void dcp_typec_claim(struct apple_dcp *dcp)
 {
-	scoped_guard(mutex, &dcp->hpd_mutex)
-		dcp->crtc_unplugs = dcp->typec_unplugs;
-	WRITE_ONCE(dcp->crtc_fw_unplugs, DCP_TYPEC_FW_UNPLUGS(READ_ONCE(dcp->typec_fw_state)));
+	guard(mutex)(&dcp->hpd_mutex);
+	dcp_typec_claim_locked(dcp, dcp_typec_fw_unplugs(dcp));
 }
 
 /* The unplugs the firmware reported so far. */

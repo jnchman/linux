@@ -1760,11 +1760,21 @@ static void v27_external_backlight_apply_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, dcp->brightness.update);
 }
 
+enum v27_link_event {
+	V27_LINK_STABLE,
+	V27_LOSS_ON_PARAM,
+	V27_LOSS_ON_SELECTION,
+	V27_BLINK_ON_SELECTION,
+	V27_REPLACE_ON_HINT,
+};
+
 struct v27_panel_curve_wire {
 	struct apple_dcp dcp;
 	struct work_struct ack_work;
 	u64 pending_ack;
 	bool unplug_on_param;
+	enum v27_link_event event;
+	u32 hint_ids[2];
 	u32 param_status;
 	u32 minimum;
 	unsigned int selections;
@@ -1826,14 +1836,24 @@ static int v27_panel_curve_send(struct apple_dcp *dcp, u8 endpoint, u64 message)
 		if (get_unaligned_le32(in) == 15) {
 			if (w->unplug_on_param)
 				dcp->typec_generation++;
+			if (w->event == V27_LOSS_ON_PARAM)
+				dcp_mode_hotplug(&dcp->mode_state, false, NULL);
 			w->minimum = get_unaligned_le32(in + 4);
 			put_unaligned_le32(w->param_status, out);
 		} else {
+			if (w->hints < ARRAY_SIZE(w->hint_ids))
+				w->hint_ids[w->hints] = get_unaligned_le32(in);
 			w->hints++;
+			if (w->event == V27_REPLACE_ON_HINT && get_unaligned_le32(in) == 3)
+				dcp->typec_generation++;
 			put_unaligned_le32(0, out);
 		}
 	} else if (!memcmp(hdr->tag, "364A", 4)) {
 		w->selections++;
+		if (w->event == V27_LOSS_ON_SELECTION || w->event == V27_BLINK_ON_SELECTION)
+			dcp_mode_hotplug(&dcp->mode_state, false, NULL);
+		if (w->event == V27_BLINK_ON_SELECTION)
+			dcp_mode_hotplug(&dcp->mode_state, true, NULL);
 		put_unaligned_le32(0, out);
 	} else if (!memcmp(hdr->tag, "021A", 4)) {
 		w->get_calls++;
@@ -1909,13 +1929,12 @@ static struct v27_panel_curve_wire *v27_panel_curve_init(struct kunit *test)
 	return w;
 }
 
-static void v27_adaptive_result_test(struct kunit *test)
+static struct drm_crtc_state *v27_adaptive_init(struct kunit *test, struct apple_dcp *dcp)
 {
-	struct v27_panel_curve_wire *w = v27_panel_curve_init(test);
 	struct drm_crtc_state *state = kunit_kzalloc(test, sizeof(*state), GFP_KERNEL);
-	struct apple_dcp *dcp = &w->dcp;
 	struct dcp_display_mode *mode;
 
+	spin_lock_init(&dcp->mode_state.lock);
 	KUNIT_ASSERT_NOT_NULL(test, state);
 	mode = kunit_kzalloc(test, sizeof(*mode), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, mode);
@@ -1937,19 +1956,28 @@ static void v27_adaptive_result_test(struct kunit *test)
 	state->mode = mode->mode;
 	state->vrr_enabled = true;
 
+	return state;
+}
+
+static void v27_adaptive_result_test(struct kunit *test)
+{
+	struct v27_panel_curve_wire *w = v27_panel_curve_init(test);
+	struct apple_dcp *dcp = &w->dcp;
+	struct drm_crtc_state *state = v27_adaptive_init(test, dcp);
+
 	/* A refused minimum on a fixed link still needs a real mode set. */
 	w->param_status = 1;
-	KUNIT_EXPECT_EQ(test, iomfb_modeset_v27(dcp, state), 0);
-	KUNIT_EXPECT_EQ(test, w->minimum, mode->min_vrr);
+	KUNIT_EXPECT_EQ(test, iomfb_modeset_v27(dcp, state, dcp->typec_generation), 0);
+	KUNIT_EXPECT_EQ(test, w->minimum, dcp->modes[0].min_vrr);
 	KUNIT_EXPECT_EQ(test, w->selections, 1U);
 	KUNIT_EXPECT_FALSE(test, dcp->vrr_enabled);
 	w->param_status = 0;
-	KUNIT_ASSERT_EQ(test, iomfb_modeset_v27(dcp, state), 0);
+	KUNIT_ASSERT_EQ(test, iomfb_modeset_v27(dcp, state, dcp->typec_generation), 0);
 	KUNIT_EXPECT_TRUE(test, dcp->vrr_enabled);
 	KUNIT_EXPECT_EQ(test, w->selections, 2U);
 	state->vrr_enabled = false;
 	w->param_status = 1;
-	KUNIT_EXPECT_LT(test, iomfb_modeset_v27(dcp, state), 0);
+	KUNIT_EXPECT_LT(test, iomfb_modeset_v27(dcp, state, dcp->typec_generation), 0);
 	KUNIT_EXPECT_EQ(test, w->minimum, 0U);
 	KUNIT_EXPECT_EQ(test, w->selections, 2U);
 	KUNIT_EXPECT_EQ(test, w->hints, 4U);
@@ -1957,9 +1985,64 @@ static void v27_adaptive_result_test(struct kunit *test)
 	/* A reply from the departed sink cannot select a timing on the next one. */
 	w->param_status = 0;
 	w->unplug_on_param = true;
-	KUNIT_EXPECT_EQ(test, iomfb_modeset_v27(dcp, state), -ESTALE);
+	KUNIT_EXPECT_EQ(test, iomfb_modeset_v27(dcp, state, dcp->typec_generation), -ESTALE);
 	KUNIT_EXPECT_EQ(test, w->selections, 2U);
 	KUNIT_EXPECT_EQ(test, w->hints, 4U);
+}
+
+static void v27_modeset_link_test(struct kunit *test)
+{
+	static const struct {
+		enum v27_link_event event;
+		u32 status;
+		unsigned int selections;
+		unsigned int hints;
+	} cases[] = {
+		{ V27_LOSS_ON_PARAM, 1, 0, 0 },
+		{ V27_LOSS_ON_SELECTION, 0, 1, 0 },
+		{ V27_BLINK_ON_SELECTION, 0, 1, 0 },
+		{ V27_REPLACE_ON_HINT, 0, 1, 1 },
+		{ V27_LINK_STABLE, 1, 1, 2 },
+	};
+	struct v27_panel_curve_wire *w = v27_panel_curve_init(test);
+	struct apple_dcp *dcp = &w->dcp;
+	struct drm_crtc_state *state = v27_adaptive_init(test, dcp);
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(cases); i++) {
+		bool connected = true;
+		int ret;
+
+		dcp->typec_generation = 7;
+		dcp->vrr_enabled = false;
+		dcp->vrr_floor.uncertain = false;
+		w->hints = 0;
+		memset(w->hint_ids, 0, sizeof(w->hint_ids));
+		w->selections = 0;
+		w->minimum = 0;
+		w->event = cases[i].event;
+		w->param_status = cases[i].status;
+		dcp_mode_begin(&dcp->mode_state);
+		ret = iomfb_modeset_v27(dcp, state, dcp->typec_generation);
+		dcp_mode_finish(&dcp->mode_state, !ret, &connected);
+		kunit_info(test, "case %u: ret %d gen %llu digital %u hints %u VRR %d valid %d\n",
+			   i, ret, dcp->typec_generation, w->selections, w->hints,
+			   dcp->vrr_enabled, dcp->mode_state.valid);
+		KUNIT_EXPECT_EQ(test, ret, w->event == V27_LINK_STABLE ? 0 : -ESTALE);
+		KUNIT_EXPECT_EQ(test, w->minimum, 48U << 16);
+		KUNIT_EXPECT_EQ(test, w->selections, cases[i].selections);
+		KUNIT_EXPECT_EQ(test, w->hints, cases[i].hints);
+		if (cases[i].hints)
+			KUNIT_EXPECT_EQ(test, w->hint_ids[0], 3U);
+		if (cases[i].hints == 2)
+			KUNIT_EXPECT_EQ(test, w->hint_ids[1], 6U);
+		KUNIT_EXPECT_FALSE(test, dcp->vrr_enabled);
+		KUNIT_EXPECT_EQ(test, dcp->mode_state.valid, w->event == V27_LINK_STABLE);
+		KUNIT_EXPECT_EQ(test, dcp->typec_generation,
+				w->event == V27_REPLACE_ON_HINT ? 8ULL : 7ULL);
+		KUNIT_EXPECT_EQ(test, connected, w->event != V27_LOSS_ON_PARAM &&
+				w->event != V27_LOSS_ON_SELECTION);
+	}
 }
 
 static void v27_panel_curve_clear_active_test(struct kunit *test)
@@ -2162,6 +2245,7 @@ static struct kunit_case v27_cases[] = {
 	KUNIT_CASE(v27_external_backlight_apply_test),
 	KUNIT_CASE(v27_external_backlight_update_test),
 	KUNIT_CASE(v27_adaptive_result_test),
+	KUNIT_CASE(v27_modeset_link_test),
 	KUNIT_CASE(v27_panel_curve_clear_active_test),
 	KUNIT_CASE(v27_panel_curve_clear_absent_test),
 	KUNIT_CASE(v27_panel_curve_clear_error_once_test),

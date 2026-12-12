@@ -3223,12 +3223,16 @@ static int dcp_push_context(struct apple_dcp *dcp, enum dcp_context_id context,
 /*
  * Keep parameter 15 and the selection which applies it in one transaction.
  * A late reply owns the saved request, never the next modeset's dcp->mode.
+ * Each subsequent hint or A007 has its own transaction and the same
+ * generation. The waiter and the transport each own one reference.
  */
-struct iomfb_v27_selection {
+struct iomfb_modeset_rpc {
 	struct iomfb_transaction transaction;
 	struct completion done;
 	struct kref ref;
 	struct dcp_set_digital_out_mode_req mode;
+	const struct dcp_method_entry *method;
+	struct iomfb_property hint;
 	u64 generation;
 	u32 minimum;
 	int result;
@@ -3237,20 +3241,27 @@ struct iomfb_v27_selection {
 	bool expired;
 };
 
+/* Firmware can withdraw the mode without the mux seeing a disconnect. */
+bool iomfb_modeset_current(struct apple_dcp *dcp, u64 generation)
+{
+	guard(spinlock_irqsave)(&dcp->mode_state.lock);
+	return !dcp->mode_state.invalidated && generation == READ_ONCE(dcp->typec_generation);
+}
+
 static void iomfb_selection_free(struct kref *ref)
 {
-	kfree(container_of(ref, struct iomfb_v27_selection, ref));
+	kfree(container_of(ref, struct iomfb_modeset_rpc, ref));
 }
 
 static void iomfb_selection_release(struct iomfb_transaction *transaction)
 {
-	struct iomfb_v27_selection *sel =
-		container_of(transaction, struct iomfb_v27_selection, transaction);
+	struct iomfb_modeset_rpc *sel =
+		container_of(transaction, struct iomfb_modeset_rpc, transaction);
 
 	kref_put(&sel->ref, iomfb_selection_free);
 }
 
-static void iomfb_selection_finish(struct apple_dcp *dcp, struct iomfb_v27_selection *sel,
+static void iomfb_selection_finish(struct apple_dcp *dcp, struct iomfb_modeset_rpc *sel,
 				   int result)
 {
 	sel->result = result;
@@ -3267,9 +3278,9 @@ static void iomfb_selection_done(struct apple_dcp *dcp, void *out, void *cookie)
 	iomfb_selection_finish(dcp, cookie, ret);
 }
 
-static bool iomfb_selection_current(struct apple_dcp *dcp, struct iomfb_v27_selection *sel)
+static bool iomfb_selection_current(struct apple_dcp *dcp, struct iomfb_modeset_rpc *sel)
 {
-	if (sel->generation != READ_ONCE(dcp->typec_generation))
+	if (!iomfb_modeset_current(dcp, sel->generation))
 		iomfb_selection_finish(dcp, sel, -ESTALE);
 	else if (READ_ONCE(sel->expired))
 		iomfb_selection_finish(dcp, sel, -ETIMEDOUT);
@@ -3278,7 +3289,7 @@ static bool iomfb_selection_current(struct apple_dcp *dcp, struct iomfb_v27_sele
 	return false;
 }
 
-static void iomfb_selection_send(struct apple_dcp *dcp, struct iomfb_v27_selection *sel)
+static void iomfb_selection_send(struct apple_dcp *dcp, struct iomfb_modeset_rpc *sel)
 {
 	int ret;
 
@@ -3294,7 +3305,7 @@ static void iomfb_selection_send(struct apple_dcp *dcp, struct iomfb_v27_selecti
 
 static void iomfb_adaptive_done(struct apple_dcp *dcp, void *out, void *cookie)
 {
-	struct iomfb_v27_selection *sel = cookie;
+	struct iomfb_modeset_rpc *sel = cookie;
 
 	/* The transport prefills an unwritten status with all ones. */
 	if (!out || get_unaligned_le32(out) == U32_MAX) {
@@ -3314,8 +3325,8 @@ static void iomfb_adaptive_done(struct apple_dcp *dcp, void *out, void *cookie)
 
 static void iomfb_selection_start(struct apple_dcp *dcp, struct iomfb_transaction *transaction)
 {
-	struct iomfb_v27_selection *sel =
-		container_of(transaction, struct iomfb_v27_selection, transaction);
+	struct iomfb_modeset_rpc *sel =
+		container_of(transaction, struct iomfb_modeset_rpc, transaction);
 	struct dcp_set_parameter_dcp param = {
 		.param = 15,
 		.value = { sel->minimum },
@@ -3336,17 +3347,42 @@ static void iomfb_selection_start(struct apple_dcp *dcp, struct iomfb_transactio
 		iomfb_selection_finish(dcp, sel, ret);
 }
 
-int iomfb_v27_select_mode(struct apple_dcp *dcp, bool adaptive, u32 minimum, bool *vrr)
+static int iomfb_modeset_wait(struct apple_dcp *dcp, struct iomfb_modeset_rpc *sel,
+			      unsigned int timeout_ms)
 {
-	struct iomfb_v27_selection *sel;
 	int ret = 0;
+
+	sel->transaction.release = iomfb_selection_release;
+	init_completion(&sel->done);
+	kref_init(&sel->ref);
+	kref_get(&sel->ref);
+	if (iomfb_uses_queue(dcp))
+		ret = iomfb_queue(dcp, &sel->transaction);
+	else
+		sel->transaction.start(dcp, &sel->transaction);
+
+	if (ret) {
+		iomfb_selection_release(&sel->transaction);
+	} else if (!wait_for_completion_timeout(&sel->done, msecs_to_jiffies(timeout_ms))) {
+		WRITE_ONCE(sel->expired, true);
+		ret = -ETIMEDOUT;
+	} else {
+		ret = sel->result;
+	}
+	return iomfb_modeset_current(dcp, sel->generation) ? ret : -ESTALE;
+}
+
+int iomfb_v27_select_mode(struct apple_dcp *dcp, u64 generation, bool adaptive,
+			  u32 minimum, bool *vrr)
+{
+	struct iomfb_modeset_rpc *sel;
+	int ret;
 
 	sel = kzalloc_obj(*sel);
 	if (!sel)
 		return -ENOMEM;
 	sel->transaction.start = iomfb_selection_start;
-	sel->transaction.release = iomfb_selection_release;
-	sel->generation = READ_ONCE(dcp->typec_generation);
+	sel->generation = generation;
 	sel->mode = dcp->mode;
 	sel->armed = dcp->vrr_enabled || dcp->vrr_floor.uncertain;
 	/* A clamshell pipe may still remember the last external floor. */
@@ -3354,26 +3390,67 @@ int iomfb_v27_select_mode(struct apple_dcp *dcp, bool adaptive, u32 minimum, boo
 			(dcp->fixed_connector_type != DRM_MODE_CONNECTOR_eDP ||
 			 (dcp->clamshell && dcp->connector_type == DRM_MODE_CONNECTOR_USB));
 	sel->minimum = sel->adaptive ? minimum : 0;
-	init_completion(&sel->done);
-	kref_init(&sel->ref);
-	kref_get(&sel->ref);
-	if (iomfb_uses_queue(dcp))
-		ret = iomfb_queue(dcp, &sel->transaction);
-	else
-		iomfb_selection_start(dcp, &sel->transaction);
-
-	if (ret) {
-		iomfb_selection_release(&sel->transaction);
-	} else if (!wait_for_completion_timeout(&sel->done, msecs_to_jiffies(8500))) {
-		WRITE_ONCE(sel->expired, true);
-		ret = -ETIMEDOUT;
-	} else {
-		ret = sel->generation == READ_ONCE(dcp->typec_generation) ? sel->result : -ESTALE;
-		if (!ret)
-			*vrr = sel->minimum != 0;
-	}
+	ret = iomfb_modeset_wait(dcp, sel, 8500);
+	if (!ret)
+		*vrr = sel->minimum != 0;
 	dcp->vrr_floor.uncertain = ret && sel->adaptive;
 	kref_put(&sel->ref, iomfb_selection_free);
+	return ret;
+}
+
+/* A007 writes no status. A non-NULL reply is its ACK. */
+static void iomfb_cm_done(struct apple_dcp *dcp, void *out, void *cookie)
+{
+	iomfb_selection_finish(dcp, cookie, out ? 0 : -EIO);
+}
+
+/* Recheck at dispatch: a hint can spend its entire wait in the queue. */
+static void iomfb_post_mode_start(struct apple_dcp *dcp, struct iomfb_transaction *transaction)
+{
+	struct iomfb_modeset_rpc *rpc =
+		container_of(transaction, struct iomfb_modeset_rpc, transaction);
+	int ret;
+
+	if (!iomfb_selection_current(dcp, rpc))
+		return;
+	if (rpc->hint.id) {
+		struct dcp_set_parameter_dcp param = {
+			.param = rpc->hint.id,
+			.value = { rpc->hint.value },
+			.count = 1,
+		};
+
+		ret = dcp_push_context(dcp, dcp_call_context(dcp, false), rpc->method,
+				       sizeof(param), sizeof(u32), &param,
+				       iomfb_selection_done, rpc, true);
+	} else {
+		u32 mode = 0;
+
+		ret = dcp_push_context(dcp, dcp_call_context(dcp, false), rpc->method,
+				       sizeof(mode), 0, &mode, iomfb_cm_done, rpc, true);
+	}
+	if (ret)
+		iomfb_selection_finish(dcp, rpc, ret);
+}
+
+int iomfb_post_mode(struct apple_dcp *dcp, u64 generation,
+		    const struct dcp_method_entry *method, const struct iomfb_property *hint)
+{
+	struct iomfb_modeset_rpc *rpc;
+	int ret;
+
+	if (!iomfb_modeset_current(dcp, generation))
+		return -ESTALE;
+	rpc = kzalloc_obj(*rpc);
+	if (!rpc)
+		return -ENOMEM;
+	rpc->transaction.start = iomfb_post_mode_start;
+	rpc->generation = generation;
+	rpc->method = method;
+	if (hint)
+		rpc->hint = *hint;
+	ret = iomfb_modeset_wait(dcp, rpc, 500);
+	kref_put(&rpc->ref, iomfb_selection_free);
 	return ret;
 }
 
@@ -6924,7 +7001,7 @@ VISIBLE_IF_KUNIT bool dcp_hdmi_pq_from_sdr(struct apple_dcp *dcp, bool mode_lost
 	       (mode_lost || !READ_ONCE(dcp->hdmi_link_settled));
 }
 
-static void dcp_hdmi_sdr_before_pq(struct apple_dcp *dcp,
+static void dcp_hdmi_sdr_before_pq(struct apple_dcp *dcp, u64 generation,
 				   struct drm_crtc_state *crtc_state)
 {
 	struct dcp_color_request pq = dcp->color_req;
@@ -6934,7 +7011,7 @@ static void dcp_hdmi_sdr_before_pq(struct apple_dcp *dcp,
 	dcp->color_req.colorspace = DRM_MODE_COLORIMETRY_DEFAULT;
 	dcp->pq_requested = false;
 	dev_info(dcp->dev, "HDMI link set up again: SDR mode set before PQ\n");
-	ret = iomfb_modeset_v27(dcp, crtc_state);
+	ret = iomfb_modeset_v27(dcp, crtc_state, generation);
 	if (ret)
 		dev_warn(dcp->dev, "SDR mode set before PQ failed: %d\n", ret);
 	dcp->color_req = pq;
@@ -6950,7 +7027,9 @@ static int dcp_crtc_modeset(struct drm_crtc *crtc,
 	struct drm_crtc_state *crtc_state;
 	unsigned int action;
 	int ret = -EIO;
-	bool modeset, mode_lost;
+	bool modeset, mode_lost, typec;
+	u64 generation;
+	u32 fw_unplugs;
 
 	if (iomfb_is_m4(dcp)) {
 		struct drm_display_mode fixed;
@@ -7040,6 +7119,9 @@ static int dcp_crtc_modeset(struct drm_crtc *crtc,
 		dcp_hdr_infoframe_stop(dcp);
 	dcp_hdr_metadata_forget(dcp);
 	iomfb_v27_idle_cache_invalidate(dcp);
+	generation = READ_ONCE(dcp->typec_generation);
+	fw_unplugs = dcp_typec_fw_unplugs(dcp);
+	typec = dcp_is_typec_output(dcp);
 	dcp_mode_begin(&dcp->mode_state);
 	switch (dcp->fw_compat) {
 	case DCP_FIRMWARE_V_12_3:
@@ -7061,30 +7143,44 @@ static int dcp_crtc_modeset(struct drm_crtc *crtc,
 		ret = iomfb_v14_7_modeset(dcp, crtc_state);
 		break;
 	case DCP_FIRMWARE_H17P:
-		ret = iomfb_modeset_h17p(dcp, crtc_state,
-			drm_atomic_get_new_plane_state(commit, crtc->primary));
+		ret = iomfb_modeset_h17p(dcp, crtc_state, generation,
+					 drm_atomic_get_new_plane_state(commit, crtc->primary));
 		break;
 	case DCP_FIRMWARE_V_27_0:
 		if (dcp_hdmi_pq_from_sdr(dcp, mode_lost))
-			dcp_hdmi_sdr_before_pq(dcp, crtc_state);
-		ret = iomfb_modeset_v27(dcp, crtc_state);
+			dcp_hdmi_sdr_before_pq(dcp, generation, crtc_state);
+		ret = iomfb_modeset_v27(dcp, crtc_state, generation);
 		break;
 	default:
 		WARN_ONCE(true, "Unexpected firmware version: %u\n",
 			  dcp->fw_compat);
 		break;
 	}
-	if (!ret) {
-		WRITE_ONCE(dcp->hdmi_link_settled, true);
-		if (dcp->output_edr)
-			dcp_panel_clear_layer0_curve(dcp);
-	}
+	if (!ret && dcp->output_edr)
+		dcp_panel_clear_layer0_curve(dcp);
 
+	/* Serialize the final generation check and claim with mux replacement. */
+	if (typec)
+		mutex_lock(&dcp->hpd_mutex);
+	if (!ret && (generation != READ_ONCE(dcp->typec_generation) ||
+		     (typec && fw_unplugs != dcp_typec_fw_unplugs(dcp))))
+		ret = -ESTALE;
 	action = dcp_mode_finish(&dcp->mode_state, !ret, dcp->connector ?
 				&dcp->connector->connected : NULL);
-	/* A successful mode set makes the CRTC owner of this Type-C session. */
-	if (!ret && dcp_is_typec_output(dcp))
-		dcp_typec_claim(dcp);
+	if (!ret && !READ_ONCE(dcp->mode_state.valid))
+		ret = -ESTALE;
+	if (typec) {
+		if (!ret)
+			dcp_typec_claim_locked(dcp, fw_unplugs);
+		mutex_unlock(&dcp->hpd_mutex);
+	}
+	if (!ret) {
+		WRITE_ONCE(dcp->hdmi_link_settled, true);
+	} else if (ret == -ESTALE) {
+		dcp->vrr_floor.uncertain |= dcp->vrr_enabled;
+		dcp->vrr_enabled = false;
+		WRITE_ONCE(dcp->pq_cm_mode0, false);
+	}
 	/* An external mode set that failed leaves the CRTC without a link too. */
 	if (ret && dcp->hw.iomfb_method_profile == DCP_IOMFB_METHODS_H17P_EXTERNAL)
 		action |= DCP_HOTPLUG_NOTIFY;

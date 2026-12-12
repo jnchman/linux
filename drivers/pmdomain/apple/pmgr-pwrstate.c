@@ -180,7 +180,8 @@ static int apple_pmgr_ps_clear_latch(struct apple_pmgr_ps *ps, u32 reg, u32 *cur
 	u32 off = (reg & ~APPLE_PMGR_PS_TARGET) | APPLE_PMGR_PS_PWRGATE;
 	int ret;
 
-	if (ps->system_sleep || ps->wait_parent || ps->strict_state ||
+	if ((ps->genpd.flags & GENPD_FLAG_ALWAYS_ON) ||
+	    ps->system_sleep || ps->wait_parent || ps->strict_state ||
 	    ps->externally_clocked || !(*cur & APPLE_PMGR_BUSY) ||
 	    FIELD_GET(APPLE_PMGR_PS_ACTUAL, *cur) == APPLE_PMGR_PS_ACTIVE)
 		return -ETIMEDOUT;
@@ -232,7 +233,9 @@ static int __apple_pmgr_ps_set(struct generic_pm_domain *genpd, u32 pstate,
 		if (ps->force_reset)
 			reg_pre |= APPLE_PMGR_PS_RESET;
 
-		regmap_write(ps->regmap, ps->offset, reg_pre);
+		ret = regmap_write(ps->regmap, ps->offset, reg_pre);
+		if (ret)
+			return ret;
 
 		ret = regmap_read_poll_timeout_atomic(
 			ps->regmap, ps->offset, cur,
@@ -240,10 +243,8 @@ static int __apple_pmgr_ps_set(struct generic_pm_domain *genpd, u32 pstate,
 			(reg_pre & (APPLE_PMGR_DEV_DISABLE | APPLE_PMGR_PS_RESET)), 1,
 			APPLE_PMGR_PS_SET_TIMEOUT);
 
-		if (ret < 0)
-			dev_err_ratelimited(ps->dev,
-					    "PS %s: Failed to set reset/disable bits (now: 0x%x)\n",
-					    genpd->name, cur);
+		if (ret)
+			return ret;
 	}
 
 	/*
@@ -253,11 +254,15 @@ static int __apple_pmgr_ps_set(struct generic_pm_domain *genpd, u32 pstate,
 	 */
 	if ((ps->macos_lower || ps->auto_pm_opt_in) && pstate != APPLE_PMGR_PS_ACTIVE &&
 	    (reg & APPLE_PMGR_AUTO_ENABLE)) {
-		regmap_write(ps->regmap, ps->offset,
-			     reg & ~(APPLE_PMGR_AUTO_ENABLE | APPLE_PMGR_FLAGS | APPLE_PMGR_BUSY));
-		regmap_read_poll_timeout_atomic(ps->regmap, ps->offset, cur,
-						FIELD_GET(APPLE_PMGR_PS_ACTUAL, cur) ==
-						APPLE_PMGR_PS_ACTIVE, 1, timeout);
+		reg &= ~(APPLE_PMGR_AUTO_ENABLE | APPLE_PMGR_FLAGS | APPLE_PMGR_BUSY);
+		ret = regmap_write(ps->regmap, ps->offset, reg);
+		if (ret)
+			return ret;
+		ret = regmap_read_poll_timeout_atomic(ps->regmap, ps->offset, cur,
+						      FIELD_GET(APPLE_PMGR_PS_ACTUAL, cur) ==
+						      APPLE_PMGR_PS_ACTIVE, 1, timeout);
+		if (ret)
+			return ret;
 	}
 
 	/* Do not replay the hardware-owned BUSY bit in this whole-word write. */
@@ -272,7 +277,7 @@ static int __apple_pmgr_ps_set(struct generic_pm_domain *genpd, u32 pstate,
 	dev_dbg(ps->dev, "PS %s: pwrstate = 0x%x: 0x%x\n", genpd->name, pstate, reg);
 
 	ret = regmap_write(ps->regmap, ps->offset, reg);
-	if (ret && (ps->strict_state || clear_auto_pm))
+	if (ret)
 		return ret;
 	cur = reg;
 
@@ -320,7 +325,7 @@ static int __apple_pmgr_ps_set(struct generic_pm_domain *genpd, u32 pstate,
 	 * Do not power-gate or PS-reset a domain when clearing auto-PM under
 	 * live consumer firmware: propagate the timeout with state intact.
 	 */
-	if (ret < 0 && pstate == APPLE_PMGR_PS_ACTIVE && !clear_auto_pm) {
+	if (ret == -ETIMEDOUT && pstate == APPLE_PMGR_PS_ACTIVE && !clear_auto_pm) {
 		u32 stalled = cur;
 
 		if (!apple_pmgr_ps_clear_latch(ps, reg, &cur)) {
@@ -382,9 +387,7 @@ report:
 		} else {
 			/* Not all devices implement this; this is a no-op where not implemented. */
 			reg |= APPLE_PMGR_AUTO_ENABLE;
-			if (ps->strict_state)
-				return regmap_write(ps->regmap, ps->offset, reg);
-			regmap_write(ps->regmap, ps->offset, reg);
+			return regmap_write(ps->regmap, ps->offset, reg);
 		}
 	}
 
@@ -461,7 +464,7 @@ static int apple_pmgr_ps_power_on(struct generic_pm_domain *genpd)
 
 	ret = apple_pmgr_ps_set(genpd, APPLE_PMGR_PS_ACTIVE,
 				!ps->no_auto_enable && !ps->no_auto_pm);
-	if (ret && !ps->system_sleep)
+	if (ret && !ps->system_sleep && !(genpd->flags & GENPD_FLAG_ALWAYS_ON))
 		apple_pmgr_ps_set(genpd, APPLE_PMGR_PS_PWRGATE, false);
 
 	return ret;
@@ -474,7 +477,7 @@ static int apple_pmgr_ps_power_off(struct generic_pm_domain *genpd)
 
 	if (ps->firmware_owned)
 		return 0;
-	if (ps->inherited_on || ps->auto_managed)
+	if (ps->inherited_on || ps->auto_managed || (genpd->flags & GENPD_FLAG_ALWAYS_ON))
 		return -EBUSY;
 	/* A live coprocessor keeps this domain through system sleep. */
 	if (ps->sleep_retained && ps->system_sleep)
@@ -618,7 +621,8 @@ int apple_pmgr_ps_cycle(struct device_node *np)
 		ret = -EPROBE_DEFER;
 		goto out;
 	}
-	if (ps->firmware_owned || ps->inherited_on || ps->auto_managed) {
+	if (ps->firmware_owned || ps->inherited_on || ps->auto_managed ||
+	    (ps->genpd.flags & GENPD_FLAG_ALWAYS_ON)) {
 		ret = -EPERM;
 		goto out;
 	}
@@ -753,11 +757,13 @@ static void apple_pmgr_ps_resync(struct device *dev, bool lower)
 	 */
 	if (ps->min_state && ps->min_state <= APPLE_PMGR_PS_ACTIVE) {
 		spin_lock_irqsave(&ps->genpd.slock, flags);
-		if (!regmap_read(ps->regmap, ps->offset, &reg) &&
-		    FIELD_GET(APPLE_PMGR_PS_MIN, reg) != ps->min_state)
-			regmap_update_bits(ps->regmap, ps->offset,
-					   APPLE_PMGR_FLAGS | APPLE_PMGR_PS_MIN,
-					   FIELD_PREP(APPLE_PMGR_PS_MIN, ps->min_state));
+		ret = regmap_read(ps->regmap, ps->offset, &reg);
+		if (!ret && FIELD_GET(APPLE_PMGR_PS_MIN, reg) != ps->min_state)
+			ret = regmap_update_bits(ps->regmap, ps->offset,
+						 APPLE_PMGR_FLAGS | APPLE_PMGR_PS_MIN,
+						 FIELD_PREP(APPLE_PMGR_PS_MIN, ps->min_state));
+		if (ret)
+			goto unlock;
 		spin_unlock_irqrestore(&ps->genpd.slock, flags);
 	}
 
@@ -844,31 +850,34 @@ static int apple_pmgr_reset_assert(struct reset_controller_dev *rcdev, unsigned 
 
 	dev_dbg(ps->dev, "PS 0x%x: assert reset\n", ps->offset);
 	/* Quiesce device before asserting reset */
-	regmap_update_bits(ps->regmap, ps->offset, APPLE_PMGR_FLAGS | APPLE_PMGR_DEV_DISABLE,
-			   APPLE_PMGR_DEV_DISABLE);
+	ret = regmap_update_bits(ps->regmap, ps->offset, APPLE_PMGR_FLAGS | APPLE_PMGR_DEV_DISABLE,
+				 APPLE_PMGR_DEV_DISABLE);
+	if (ret)
+		goto unlock;
+
 	if (ps->needs_reset_idle_wait) {
 		ret = regmap_read_poll_timeout_atomic(ps->regmap, ps->offset,
 						      reg, !(reg & APPLE_PMGR_BUSY),
 						      1, APPLE_PMGR_PS_SET_TIMEOUT);
 		if (ret) {
-			dev_err(ps->dev, "reset quiesce timed out offset=%#x reg=%#x\n",
-				ps->offset, reg);
-			spin_unlock_irqrestore(&ps->genpd.slock, flags);
-			return ret;
+			dev_err(ps->dev, "reset quiesce failed at offset=%#x: %d\n",
+				ps->offset, ret);
+			goto unlock;
 		}
 	}
-	regmap_update_bits(ps->regmap, ps->offset, APPLE_PMGR_FLAGS | APPLE_PMGR_RESET,
-			   APPLE_PMGR_RESET);
-
+	ret = regmap_update_bits(ps->regmap, ps->offset, APPLE_PMGR_FLAGS | APPLE_PMGR_RESET,
+				 APPLE_PMGR_RESET);
+unlock:
 	spin_unlock_irqrestore(&ps->genpd.slock, flags);
 
-	return 0;
+	return ret;
 }
 
 static int apple_pmgr_reset_deassert(struct reset_controller_dev *rcdev, unsigned long id)
 {
 	struct apple_pmgr_ps *ps = rcdev_to_apple_pmgr_ps(rcdev);
 	unsigned long flags;
+	int ret;
 
 	if (ps->firmware_owned || ps->inherited_on || ps->auto_managed)
 		return -EPERM;
@@ -879,8 +888,10 @@ static int apple_pmgr_reset_deassert(struct reset_controller_dev *rcdev, unsigne
 	spin_lock_irqsave(&ps->genpd.slock, flags);
 
 	dev_dbg(ps->dev, "PS 0x%x: deassert reset\n", ps->offset);
-	regmap_update_bits(ps->regmap, ps->offset, APPLE_PMGR_FLAGS | APPLE_PMGR_RESET, 0);
-	regmap_update_bits(ps->regmap, ps->offset, APPLE_PMGR_FLAGS | APPLE_PMGR_DEV_DISABLE, 0);
+	ret = regmap_update_bits(ps->regmap, ps->offset, APPLE_PMGR_FLAGS | APPLE_PMGR_RESET, 0);
+	if (!ret)
+		ret = regmap_update_bits(ps->regmap, ps->offset,
+					 APPLE_PMGR_FLAGS | APPLE_PMGR_DEV_DISABLE, 0);
 
 	if (ps->genpd.status == GENPD_STATE_OFF)
 		dev_err_ratelimited(ps->dev,
@@ -889,7 +900,7 @@ static int apple_pmgr_reset_deassert(struct reset_controller_dev *rcdev, unsigne
 
 	spin_unlock_irqrestore(&ps->genpd.slock, flags);
 
-	return 0;
+	return ret;
 }
 
 static int apple_pmgr_reset_reset(struct reset_controller_dev *rcdev, unsigned long id)
@@ -910,11 +921,14 @@ static int apple_pmgr_reset_reset(struct reset_controller_dev *rcdev, unsigned l
 static int apple_pmgr_reset_status(struct reset_controller_dev *rcdev, unsigned long id)
 {
 	struct apple_pmgr_ps *ps = rcdev_to_apple_pmgr_ps(rcdev);
-	u32 reg = 0;
+	u32 reg;
+	int ret;
 
 	if (ps->firmware_owned || ps->inherited_on || ps->auto_managed)
 		return -EPERM;
-	regmap_read(ps->regmap, ps->offset, &reg);
+	ret = regmap_read(ps->regmap, ps->offset, &reg);
+	if (ret)
+		return ret;
 
 	return !!(reg & APPLE_PMGR_RESET);
 }
@@ -1396,10 +1410,13 @@ static int apple_pmgr_ps_probe_with_regmap(struct platform_device *pdev,
 		return dev_err_probe(dev, ret, "parent power domain unavailable\n");
 
 	ret = of_property_read_u32(node, "apple,min-state", &ps->min_state);
-	if (ret == 0 && ps->min_state <= APPLE_PMGR_PS_ACTIVE &&
-	    !ps->firmware_owned && !ps->auto_managed)
-		regmap_update_bits(regmap, ps->offset, APPLE_PMGR_FLAGS | APPLE_PMGR_PS_MIN,
-				   FIELD_PREP(APPLE_PMGR_PS_MIN, ps->min_state));
+	if (!ret && ps->min_state <= APPLE_PMGR_PS_ACTIVE &&
+	    !ps->firmware_owned && !ps->auto_managed) {
+		ret = regmap_update_bits(regmap, ps->offset, APPLE_PMGR_FLAGS | APPLE_PMGR_PS_MIN,
+					 FIELD_PREP(APPLE_PMGR_PS_MIN, ps->min_state));
+		if (ret)
+			return dev_err_probe(dev, ret, "cannot set minimum power state\n");
+	}
 
 	if (of_property_read_bool(node, "apple,force-disable"))
 		ps->force_disable = true;
@@ -2162,4 +2179,143 @@ module_platform_driver(apple_pmgr_ps_driver);
 
 #if IS_ENABLED(CONFIG_APPLE_PMGR_PWRSTATE_KUNIT_TEST)
 #include "pmgr-pwrstate-test.c"
+
+static void pmgr_ps_reset_io_error_test(struct kunit *test)
+{
+	struct pmgr_ps_test_reg *r;
+	struct apple_pmgr_ps *ps;
+
+	ps = pmgr_ps_test_reset_domain(test, "apple-pmgr-reset-io", &r);
+	r->parent_read_error = true;
+	KUNIT_EXPECT_EQ(test, apple_pmgr_reset_status(&ps->rcdev, 0), -EIO);
+	KUNIT_EXPECT_EQ(test, apple_pmgr_reset_assert(&ps->rcdev, 0), -EIO);
+	r->parent_read_error = false;
+	r->write_error = true;
+	KUNIT_EXPECT_EQ(test, apple_pmgr_reset_reset(&ps->rcdev, 0), -EIO);
+	KUNIT_EXPECT_EQ(test, r->nwrites, 0U);
+
+	r->write_error = false;
+	KUNIT_ASSERT_EQ(test, apple_pmgr_reset_assert(&ps->rcdev, 0), 0);
+	r->write_error = true;
+	KUNIT_EXPECT_EQ(test, apple_pmgr_reset_deassert(&ps->rcdev, 0), -EIO);
+	KUNIT_EXPECT_TRUE(test, r->val & APPLE_PMGR_DEV_DISABLE);
+	KUNIT_EXPECT_EQ(test, apple_pmgr_reset_status(&ps->rcdev, 0), 1);
+	r->write_error = false;
+	KUNIT_EXPECT_EQ(test, apple_pmgr_reset_deassert(&ps->rcdev, 0), 0);
+	KUNIT_EXPECT_FALSE(test, r->val & APPLE_PMGR_DEV_DISABLE);
+}
+
+static void pmgr_ps_power_off_prepare_test(struct kunit *test)
+{
+	struct pmgr_ps_test_reg *r;
+	struct apple_pmgr_ps *ps;
+
+	ps = pmgr_ps_test_domain(test, APPLE_PMGR_PS_ACTIVE, false, &r);
+	ps->auto_pm_opt_in = true;
+	r->val &= ~APPLE_PMGR_PS_ACTUAL;
+	r->val |= APPLE_PMGR_AUTO_ENABLE | FIELD_PREP(APPLE_PMGR_PS_AUTO, 0xf);
+	r->auto_gated = true;
+	r->stuck = true;
+
+	/* ACTUAL already reads OFF, but the intermediate ACTIVE never arrives. */
+	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_power_off(&ps->genpd), -ETIMEDOUT);
+	KUNIT_EXPECT_EQ(test, FIELD_GET(APPLE_PMGR_PS_TARGET, r->val), APPLE_PMGR_PS_ACTIVE);
+	KUNIT_EXPECT_EQ(test, r->reset_writes, 0U);
+	r->stuck = false;
+	KUNIT_ASSERT_EQ(test, apple_pmgr_ps_power_on(&ps->genpd), 0);
+	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_power_off(&ps->genpd), 0);
+}
+
+static void pmgr_ps_target_io_error_test(struct kunit *test)
+{
+	struct pmgr_ps_test_reg *r;
+	struct apple_pmgr_ps *ps;
+
+	ps = pmgr_ps_test_domain(test, APPLE_PMGR_PS_ACTIVE, false, &r);
+	r->write_error = true;
+	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_set(&ps->genpd, APPLE_PMGR_PS_ACTIVE, false),
+			-EIO);
+	ps->force_disable = true;
+	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_power_off(&ps->genpd), -EIO);
+	KUNIT_EXPECT_EQ(test, r->nwrites, 0U);
+	r->write_error = false;
+	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_power_off(&ps->genpd), 0);
+}
+
+static void pmgr_ps_always_on_latch_test(struct kunit *test)
+{
+	struct pmgr_ps_test_reg *r;
+	struct apple_pmgr_ps *ps;
+
+	ps = pmgr_ps_test_domain(test, APPLE_PMGR_PS_PWRGATE, false, &r);
+	ps->genpd.flags |= GENPD_FLAG_ALWAYS_ON;
+	r->latched = true;
+	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_power_on(&ps->genpd), -ETIMEDOUT);
+	KUNIT_EXPECT_EQ(test, r->reset_writes, 0U);
+	KUNIT_EXPECT_EQ(test, FIELD_GET(APPLE_PMGR_PS_TARGET, r->val), APPLE_PMGR_PS_ACTIVE);
+	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_power_off(&ps->genpd), -EBUSY);
+	KUNIT_EXPECT_EQ(test, r->nwrites, 1U);
+}
+
+/* Fail only the first write, allowing an erroneous AUTO_ENABLE to be observed. */
+static int pmgr_ps_test_write_once_error(void *ctx, unsigned int reg, unsigned int val)
+{
+	struct pmgr_ps_test_reg *r = ctx;
+
+	if (r->write_error) {
+		r->write_error = false;
+		return -EIO;
+	}
+	return pmgr_ps_test_write(ctx, reg, val);
+}
+
+static void pmgr_ps_min_state_resume_test(struct kunit *test)
+{
+	struct pmgr_ps_test_reg *r;
+	struct apple_pmgr_ps *ps;
+	static const struct regmap_config config = {
+		.name = "min-state",
+		.reg_bits = 32,
+		.val_bits = 32,
+		.reg_stride = 4,
+		.reg_read = pmgr_ps_test_read,
+		.reg_write = pmgr_ps_test_write_once_error,
+		.fast_io = true,
+	};
+
+	ps = pmgr_ps_test_reset_domain(test, "apple-pmgr-min-resume", &r);
+	ps->regmap = devm_regmap_init(ps->dev, NULL, r, &config);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, ps->regmap);
+	dev_set_drvdata(ps->dev, ps);
+	ps->min_state = APPLE_PMGR_PS_CLKGATE;
+	KUNIT_ASSERT_EQ(test, apple_pmgr_ps_suspend_late(ps->dev), 0);
+	KUNIT_EXPECT_TRUE(test, ps->system_sleep);
+	r->write_error = true;
+	apple_pmgr_ps_resync(ps->dev, true);
+	KUNIT_EXPECT_EQ(test, r->nwrites, 0U);
+	KUNIT_EXPECT_FALSE(test, r->val & APPLE_PMGR_AUTO_ENABLE);
+	apple_pmgr_ps_resync(ps->dev, true);
+	KUNIT_ASSERT_EQ(test, r->nwrites, 3U);
+	KUNIT_EXPECT_EQ(test, FIELD_GET(APPLE_PMGR_PS_MIN, r->writes[0]), ps->min_state);
+	KUNIT_EXPECT_FALSE(test, r->writes[0] & APPLE_PMGR_AUTO_ENABLE);
+	KUNIT_EXPECT_TRUE(test, r->writes[2] & APPLE_PMGR_AUTO_ENABLE);
+	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_resume_early(ps->dev), 0);
+	KUNIT_EXPECT_FALSE(test, ps->system_sleep);
+}
+
+static struct kunit_case pmgr_ps_error_cases[] = {
+	KUNIT_CASE(pmgr_ps_always_on_latch_test),
+	KUNIT_CASE(pmgr_ps_min_state_resume_test),
+	KUNIT_CASE(pmgr_ps_reset_io_error_test),
+	KUNIT_CASE(pmgr_ps_power_off_prepare_test),
+	KUNIT_CASE(pmgr_ps_target_io_error_test),
+	{}
+};
+
+static struct kunit_suite pmgr_ps_error_suite = {
+	.name = "apple-pmgr-pwrstate-errors",
+	.test_cases = pmgr_ps_error_cases,
+};
+
+kunit_test_suite(pmgr_ps_error_suite);
 #endif

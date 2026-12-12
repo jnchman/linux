@@ -727,10 +727,16 @@ int apple_isp_video_suspend(struct apple_isp *isp)
 
 		apple_isp_stop_streaming(isp);
 
-		/* Unreturned buffers can be resubmitted only after camera stop. */
-		spin_lock_irqsave(&isp->buf_lock, flags);
-		list_splice_init(&isp->bufs_submitted, &isp->bufs_pending);
-		spin_unlock_irqrestore(&isp->buf_lock, flags);
+		/* A fatal queue error lasts until STREAMOFF, even across sleep. */
+		if ((isp->active_vbq ?: &isp->vbq)->error) {
+			clear_bit(ISP_STATE_SLEEPING, &isp->state);
+			isp_vb2_release_buffers(isp, VB2_BUF_STATE_ERROR);
+		} else {
+			/* Only resubmit unreturned buffers after camera stop. */
+			spin_lock_irqsave(&isp->buf_lock, flags);
+			list_splice_init(&isp->bufs_submitted, &isp->bufs_pending);
+			spin_unlock_irqrestore(&isp->buf_lock, flags);
+		}
 	}
 
 	mutex_unlock(&isp->video_lock);

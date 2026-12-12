@@ -494,6 +494,44 @@ static void isp_test_error_wakeup(struct kunit *test)
 	KUNIT_EXPECT_GT(test, w.remaining, 0L);
 }
 
+/* A timed-out stream can still be open when the system goes to sleep. */
+static void isp_test_suspend_queue_error(struct kunit *test)
+{
+	struct apple_isp *isp = isp_test_alloc(test);
+
+	isp->dev = kunit_device_register(test, "apple-isp-sleep-test");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, isp->dev);
+	isp->hw = &isp_test_t6040;
+	INIT_LIST_HEAD(&isp->bufs_pending);
+	INIT_LIST_HEAD(&isp->bufs_submitted);
+	init_waitqueue_head(&isp->vbq.done_wq);
+	init_waitqueue_head(&isp->desk_vbq.done_wq);
+
+	/* Firmware has already halted, so stop needs no device access. */
+	isp->ipc_failed = true;
+	isp->ipc_error = -EIO;
+	isp->active_vbq = &isp->vbq;
+	set_bit(ISP_STATE_STREAMING, &isp->state);
+	apple_isp_video_error(isp);
+	KUNIT_ASSERT_EQ(test, apple_isp_video_suspend(isp), 0);
+	KUNIT_EXPECT_TRUE(test, isp->vbq.error);
+	KUNIT_EXPECT_FALSE(test, test_bit(ISP_STATE_STREAMING, &isp->state));
+	KUNIT_EXPECT_FALSE(test, test_bit(ISP_STATE_SLEEPING, &isp->state));
+
+	/* An error on the other queue must not suppress a desk view restart. */
+	isp->active_vbq = &isp->desk_vbq;
+	set_bit(ISP_STATE_STREAMING, &isp->state);
+	KUNIT_ASSERT_EQ(test, apple_isp_video_suspend(isp), 0);
+	KUNIT_EXPECT_TRUE(test, test_bit(ISP_STATE_SLEEPING, &isp->state));
+	clear_bit(ISP_STATE_SLEEPING, &isp->state);
+
+	set_bit(ISP_STATE_STREAMING, &isp->state);
+	apple_isp_video_error(isp);
+	KUNIT_ASSERT_EQ(test, apple_isp_video_suspend(isp), 0);
+	KUNIT_EXPECT_TRUE(test, isp->desk_vbq.error);
+	KUNIT_EXPECT_FALSE(test, test_bit(ISP_STATE_SLEEPING, &isp->state));
+}
+
 static void isp_test_exposure_control_gate(struct kunit *test)
 {
 	static const struct apple_isp_hw hw_none = { };
@@ -692,6 +730,7 @@ static struct kunit_case isp_v4l2_test_cases[] = {
 
 	KUNIT_CASE(isp_test_suspended_return),
 	KUNIT_CASE(isp_test_error_wakeup),
+	KUNIT_CASE(isp_test_suspend_queue_error),
 	KUNIT_CASE(isp_test_queue_init),
 	KUNIT_CASE(isp_test_reqbufs_limit),
 	KUNIT_CASE(isp_test_create_bufs_limit),

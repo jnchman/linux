@@ -1,0 +1,141 @@
+# SPDX-License-Identifier: (GPL-2.0 OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/gpu/apple,agx-t6031.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Apple T6031 GPU
+
+maintainers:
+  - Sasha Finkelstein <k@chaosmail.tech>
+
+description:
+  The T6031 GPU exposes seven block interrupts in addition to the
+  coprocessor mailbox. The boot loader fills the operating points,
+  firmware versions and four reserved memory regions before enabling
+  the GPU. The fourth region holds second-level page tables.
+
+properties:
+  compatible:
+    const: apple,agx-t6031
+
+  reg:
+    items:
+      - description: GPU coprocessor control registers
+      - description: GPU block MMIO registers
+
+  reg-names:
+    items:
+      - const: asc
+      - const: sgx
+
+  interrupts:
+    minItems: 7
+    maxItems: 7
+
+  mboxes:
+    maxItems: 1
+
+  power-domains:
+    maxItems: 1
+
+  post-init-providers:
+    maxItems: 1
+
+  memory-region:
+    items:
+      - description: GPU MMU translation table bases
+      - description: GPU MMU page tables
+      - description: Shared handoff structure for VM coordination
+      - description: Second-level page tables
+
+  memory-region-names:
+    items:
+      - const: ttbs
+      - const: pagetables
+      - const: handoff
+      - const: pagetables-l2
+
+  operating-points-v2: true
+
+  apple,cs-opp:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description: Operating points of the CS clock domain.
+
+  apple,afr-opp:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description: Operating points of the AFR clock domain.
+
+  apple,firmware-abi:
+    $ref: /schemas/types.yaml#/definitions/uint32-array
+    minItems: 3
+    maxItems: 3
+    description: Firmware ABI version used by the driver.
+
+  apple,firmware-version:
+    $ref: /schemas/types.yaml#/definitions/uint32-array
+    minItems: 3
+    maxItems: 3
+    description: Version of the system firmware that loaded the GPU firmware.
+
+  apple,firmware-compat:
+    $ref: /schemas/types.yaml#/definitions/uint32-array
+    minItems: 3
+    maxItems: 3
+    description: Firmware compatibility version supplied by the boot loader.
+
+required:
+  - compatible
+  - reg
+  - reg-names
+  - interrupts
+  - mboxes
+  - power-domains
+  - memory-region
+  - memory-region-names
+  - operating-points-v2
+  - apple,cs-opp
+  - apple,afr-opp
+  - apple,firmware-abi
+
+additionalProperties: false
+
+examples:
+  - |
+    #include <dt-bindings/interrupt-controller/apple-aic.h>
+    #include <dt-bindings/interrupt-controller/irq.h>
+
+    soc {
+        #address-cells = <2>;
+        #size-cells = <2>;
+
+        gpu@40a400000 {
+            compatible = "apple,agx-t6031";
+            reg = <0x4 0x0a400000 0 0x6c000>,
+                  <0x4 0x08000000 0 0x3fdc000>;
+            reg-names = "asc", "sgx";
+            interrupt-parent = <&aic>;
+            interrupts = <AIC_IRQ 0 1224 IRQ_TYPE_LEVEL_HIGH>,
+                         <AIC_IRQ 0 1225 IRQ_TYPE_LEVEL_HIGH>,
+                         <AIC_IRQ 0 1226 IRQ_TYPE_LEVEL_HIGH>,
+                         <AIC_IRQ 0 1227 IRQ_TYPE_LEVEL_HIGH>,
+                         <AIC_IRQ 0 1247 IRQ_TYPE_LEVEL_HIGH>,
+                         <AIC_IRQ 0 1249 IRQ_TYPE_LEVEL_HIGH>,
+                         <AIC_IRQ 0 1239 IRQ_TYPE_LEVEL_HIGH>;
+            mboxes = <&agx_mbox>;
+            power-domains = <&ps_gfx>;
+            post-init-providers = <&ps_gfx>;
+            memory-region = <&uat_ttbs>, <&uat_pagetables>,
+                            <&uat_handoff>, <&uat_pagetables_l2>;
+            memory-region-names = "ttbs", "pagetables", "handoff",
+                                  "pagetables-l2";
+            operating-points-v2 = <&gpu_opp>;
+            apple,cs-opp = <&gpu_cs_opp>;
+            apple,afr-opp = <&gpu_afr_opp>;
+            apple,firmware-abi = <0 0 0>;
+            apple,firmware-version = <0 0 0>;
+            apple,firmware-compat = <0 0 0>;
+            status = "disabled";
+        };
+    };
+...

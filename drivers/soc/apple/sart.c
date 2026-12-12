@@ -435,6 +435,16 @@ int apple_sart_add_allowed_region(struct apple_sart *sart, phys_addr_t paddr,
 }
 EXPORT_SYMBOL_GPL(apple_sart_add_allowed_region);
 
+static bool sart_ranges_overlap(phys_addr_t base, size_t length, phys_addr_t paddr, size_t size)
+{
+	return length && size && (base <= paddr ? paddr - base < length : base - paddr < size);
+}
+
+static bool sart_grant_matches(struct apple_sart *sart, int i, phys_addr_t base, size_t length)
+{
+	return base == sart->grants[i].paddr && length == sart->grants[i].size;
+}
+
 /*
  * Each add owns a slot, even for identical or overlapping grants. Check
  * every live intersection before retiring one. A corrupted entry could
@@ -450,16 +460,45 @@ static int sart_find_grant(struct apple_sart *sart, phys_addr_t paddr, size_t si
 		u8 flags;
 
 		sart->ops->get_entry(sart, i, &flags, &base, &length);
-		if (!flags || !length)
+		if (!flags || !sart_ranges_overlap(base, length, paddr, size))
 			continue;
-		if (base <= paddr ? paddr - base >= length : base - paddr >= size)
-			continue;
-		if (base != sart->grants[i].paddr || length != sart->grants[i].size)
+		if (!sart_grant_matches(sart, i, base, length))
 			return -EIO;
 		if (found < 0 && base == paddr && length == size)
 			found = i;
 	}
 	return found;
+}
+
+/*
+ * Either save path can sample a transient alias in another slot. Keep
+ * independent grants, but only replace a stale copy with a live entry
+ * that matches its own requested range.
+ */
+static void sart_forget_grant(struct apple_sart *sart, int index)
+{
+	phys_addr_t paddr = sart->grants[index].paddr;
+	size_t size = sart->grants[index].size;
+	int i;
+
+	clear_bit(index, &sart->used_entries);
+	for (i = 0; i < APPLE_SART_MAX_ENTRIES; i++) {
+		typeof(sart->saved[0]) *entry = &sart->saved[i];
+
+		if (test_bit(i, &sart->protected_entries))
+			continue;
+		if (i != index && !sart_ranges_overlap(entry->paddr, entry->size, paddr, size))
+			continue;
+		if (test_bit(i, &sart->used_entries)) {
+			if (sart_grant_matches(sart, i, entry->paddr, entry->size))
+				continue;
+			sart->ops->get_entry(sart, i, &entry->flags, &entry->paddr, &entry->size);
+			if (entry->flags == sart->ops->flags_allow &&
+			    sart_grant_matches(sart, i, entry->paddr, entry->size))
+				continue;
+		}
+		memset(entry, 0, sizeof(*entry));
+	}
 }
 
 int apple_sart_remove_allowed_region(struct apple_sart *sart, phys_addr_t paddr,
@@ -482,10 +521,8 @@ int apple_sart_remove_allowed_region(struct apple_sart *sart, phys_addr_t paddr,
 	}
 
 	ret = sart_clear_entry(sart, i, paddr, size);
-	if (!ret) {
-		clear_bit(i, &sart->used_entries);
-		memset(&sart->saved[i], 0, sizeof(sart->saved[i]));
-	}
+	if (!ret)
+		sart_forget_grant(sart, i);
 	spin_unlock_irqrestore(&sart->lock, irqflags);
 	return ret;
 }

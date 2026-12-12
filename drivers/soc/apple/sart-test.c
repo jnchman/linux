@@ -1021,6 +1021,95 @@ static void sart_test_replay_after_remove(struct kunit *test)
 	sart_test_check(test, t);
 }
 
+/* Slot 0 briefly aliases slot 1 while the driver takes its snapshot. */
+static void sart_test_restore_saved_alias(struct kunit *test)
+{
+	struct sart_test *t = sart_test_new(test, test->param_value);
+	struct apple_sart *sart = &t->sart;
+
+	KUNIT_ASSERT_EQ(test, apple_sart_add_allowed_region(sart, 0x1000, 0x2000), 0);
+	KUNIT_ASSERT_EQ(test, apple_sart_add_allowed_region(sart, 0x5000, 0x2000), 0);
+	sart_test_wr(t, t->ver->paddr_reg, 5);
+	apple_sart_save_now(sart);
+	KUNIT_ASSERT_EQ(test, sart->saved[0].paddr, SART_TEST_PG(5));
+	sart_test_wr(t, t->ver->paddr_reg, 1);
+	KUNIT_ASSERT_EQ(test, apple_sart_remove_allowed_region(sart, 0x5000, 0x2000), 0);
+	KUNIT_EXPECT_EQ(test, sart->used_entries, BIT(0));
+	sart_test_model(t, 0, t->ver->allow, 1, 2);
+	sart_test_check(test, t);
+
+	sart_test_power_loss(t);
+	apple_sart_restore(sart);
+	sart_test_check(test, t);
+	if (t->ver->size_reg) {
+		sart_test_power_loss(t);
+		KUNIT_ASSERT_EQ(test, apple_sart_replay(sart), 0);
+		sart_test_check(test, t);
+	}
+}
+
+/* Only stale copies may be discarded, even when live grants overlap. */
+static void sart_test_resume_saved_aliases(struct kunit *test)
+{
+	struct sart_test *t = sart_test_new(test, test->param_value);
+	struct apple_sart *sart = &t->sart;
+	u8 allow = t->ver->allow;
+
+	sart_test_preload(t, 3, allow, 5, 2);
+	sart->protected_entries = BIT(3);
+	KUNIT_ASSERT_EQ(test, apple_sart_add_allowed_region(sart, 0x5000, 0x2000), 0);
+	KUNIT_ASSERT_EQ(test, apple_sart_add_allowed_region(sart, 0x5000, 0x2000), 0);
+	KUNIT_ASSERT_EQ(test, apple_sart_add_allowed_region(sart, 0x6000, 0x2000), 0);
+	sart_test_model(t, 0, allow, 5, 2);
+	sart_test_model(t, 1, allow, 5, 2);
+	sart_test_model(t, 2, allow, 6, 2);
+
+	/* Idle slots read as an exact copy and two partial overlaps at save time. */
+	sart_test_preload(t, 4, allow, 5, 2);
+	sart_test_preload(t, 5, allow, 4, 2);
+	sart_test_preload(t, 15, allow, 6, 2);
+	sart_test_snapshot(test, t);
+	sart_test_preload(t, 4, 0, 0, 0);
+	sart_test_preload(t, 5, 0, 0, 0);
+	sart_test_preload(t, 15, 0, 0, 0);
+	KUNIT_ASSERT_EQ(test, apple_sart_remove_allowed_region(sart, 0x5000, 0x2000), 0);
+	KUNIT_EXPECT_EQ(test, sart->saved[4].flags, 0);
+	KUNIT_EXPECT_EQ(test, sart->saved[5].size, 0);
+	KUNIT_EXPECT_EQ(test, sart->saved[15].paddr, 0);
+	sart_test_model(t, 0, 0, 0, 0);
+	sart_test_power_loss(t);
+	pm_set_resume_via_firmware();
+	KUNIT_ASSERT_EQ(test, apple_sart_resume_noirq(sart->dev), 0);
+	sart_test_check(test, t);
+	if (t->ver->size_reg) {
+		sart_test_power_loss(t);
+		KUNIT_ASSERT_EQ(test, apple_sart_replay(sart), 0);
+		sart_test_check(test, t);
+	}
+}
+
+/* After wake, a lost live entry cannot corroborate a stale snapshot. */
+static void sart_test_replay_lost_alias(struct kunit *test)
+{
+	struct sart_test *t = sart_test_new(test, &sart_test_vers[2]);
+	struct apple_sart *sart = &t->sart;
+
+	KUNIT_ASSERT_EQ(test, apple_sart_add_allowed_region(sart, 0x1000, 0x1000), 0);
+	KUNIT_ASSERT_EQ(test, apple_sart_add_allowed_region(sart, 0x2000, 0x1000), 0);
+	sart_test_wr(t, 0x44, 1);
+	apple_sart_save_now(sart);
+	sart_test_power_loss(t);
+	apple_sart_restore(sart);
+	KUNIT_ASSERT_EQ(test, apple_sart_remove_allowed_region(sart, 0x1000, 0x1000), -EIO);
+	KUNIT_EXPECT_EQ(test, sart->saved[1].paddr, SART_TEST_PG(1));
+	sart3_set_entry(sart, 1, 0, 0, 0);
+	KUNIT_ASSERT_EQ(test, apple_sart_remove_allowed_region(sart, 0x1000, 0x1000), 0);
+	KUNIT_EXPECT_EQ(test, sart->used_entries, BIT(1));
+	sart_test_power_loss(t);
+	KUNIT_ASSERT_EQ(test, apple_sart_replay(sart), 0);
+	sart_test_check(test, t);
+}
+
 /* The check before a sleep exists on SARTv4 only, and needs the snapshot */
 static void sart_test_sleep_validate_unsupported(struct kunit *test)
 {
@@ -1382,6 +1471,9 @@ static struct kunit_case sart_test_cases[] = {
 	KUNIT_CASE_PARAM(sart_test_resume_last_in_use, sart_test_ver_gen_params),
 	KUNIT_CASE_PARAM(sart_test_replay, sart_test_ver_gen_params),
 	KUNIT_CASE_PARAM(sart_test_replay_after_remove, sart_test_ver_gen_params),
+	KUNIT_CASE_PARAM(sart_test_restore_saved_alias, sart_test_ver_gen_params),
+	KUNIT_CASE_PARAM(sart_test_resume_saved_aliases, sart_test_ver_gen_params),
+	KUNIT_CASE(sart_test_replay_lost_alias),
 	KUNIT_CASE_PARAM(sart_test_replay_preserves_post_wake_add, sart_test_ver_gen_params),
 	KUNIT_CASE_PARAM(sart_test_sleep_validate_unsupported, sart_test_ver_gen_params),
 	KUNIT_CASE(sart_test_sleep_validate_changed),

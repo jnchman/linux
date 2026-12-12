@@ -104,6 +104,20 @@ def build(src, out, baseline):
     for name in ('ave_buf_req_cmp', 'ave_req', 'ave_sess_alloc', 'ave_mctf_pool_crc', 'ave_mctf_pool_check', 'ave_mctf_pool_return', 'ave_sess_free_bufs', 'ave_sess_reply'):
         code += function(session, name)
     if not baseline:
+        # Match kernel diagnostics only around the extracted driver code.
+        code += '#pragma GCC diagnostic push\n'
+        code += '#pragma GCC diagnostic ignored "-Waddress-of-packed-member"\n'
+        code += '#pragma GCC diagnostic ignored "-Wsign-compare"\n'
+        v4l2 = (src / 'ave-v4l2.c').read_text()
+        code += ''.join(re.findall(r'^#define V4L2_CID_APPLE_AVE_.*\n', header, re.M))
+        code += v4l2[v4l2.index('#define AVE_MIN_W'):v4l2.index('static const u32 ave_raw_fmts')]
+        code += v4l2[v4l2.index('enum ave_codec ave_ctx_codec'):v4l2.index('static void ave_reset_fmts')]
+        for fn in ('ave_reset_fmts', 'ave_s_ctrl', 'ave_try_fmt_out', 'ave_sync_hevc_profile',
+                   'ave_s_fmt_cap', 'ave_s_fmt_out', 'ave_queue_setup'):
+            code += function(v4l2, fn)
+        code += session[session.index('struct ave_level {'):session.index('static int ave_sess_params')]
+        code += function(session, 'ave_sess_params')
+        code += '#pragma GCC diagnostic pop\n'
         fw = (src / 'ave-fw.c').read_text()
         if per_abi:
             code += 'static bool ave_allow_unqualified_t6031;\n'

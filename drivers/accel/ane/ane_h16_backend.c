@@ -148,6 +148,8 @@ struct ane_h16_device {
 	bool rpm_enabled;
 	bool rpm_held;
 	bool rpm_busy;
+	/* One runtime-idle hold on ANE_SYS while all three DARTs are parked. */
+	bool idle_sys_held;
 	/* genpd's transitions of each ANE domain across a sleep. */
 	struct ane_h16_genpd {
 		struct notifier_block nb;
@@ -821,6 +823,45 @@ static int ane_h16_cold_boot(struct ane_h16_device *h, unsigned int *restarts,
 }
 
 /*
+ * The PM core puts the DART suppliers after runtime_suspend returns.
+ * If all three use the same domain as the engine's system block, the
+ * final put can cut power to their register interface. The next request
+ * can then hang in the very first DART resume, before our callback runs,
+ * even when PMGR has reported the system domain on again.
+ *
+ * Keep just that domain referenced between requests. The engine and its
+ * children still turn off, and the DART drivers still suspend. Hand back
+ * the extra reference at wake or before system sleep.
+ */
+static void ane_h16_idle_hold_sys(struct ane_h16_device *h)
+{
+	struct device *sys;
+
+	lockdep_assert_held(&ane_h16_lock);
+	if (h->idle_sys_held || !h->powered || h->boot.soc->sys_parent)
+		return;
+	sys = h->power[0];
+	if (!sys->pm_domain)
+		return;
+	for (unsigned int i = 0; i < ARRAY_SIZE(h->dart); i++)
+		if (h->dart[i]->pm_domain != sys->pm_domain)
+			return;
+
+	/* The engine still owns its active reference here. */
+	pm_runtime_get_noresume(sys);
+	h->idle_sys_held = true;
+}
+
+static void ane_h16_idle_put_sys(struct ane_h16_device *h)
+{
+	lockdep_assert_held(&ane_h16_lock);
+	if (h->idle_sys_held) {
+		h->idle_sys_held = false;
+		pm_runtime_put_sync(h->power[0]);
+	}
+}
+
+/*
  * Boot a parked engine from the preload, as after a cold system sleep, and
  * replay every open program behind its handle. Caller holds ane_h16_lock.
  */
@@ -839,6 +880,7 @@ static void ane_h16_unpark(struct ane_h16_device *h)
 	h->resume_replayed = 0;
 	ret = ane_h16_cold_boot(h, &restarts, "wake restart/budget",
 				"on runtime wake", false);
+	ane_h16_idle_put_sys(h);
 	WRITE_ONCE(h->parked, false);
 	WRITE_ONCE(h->session.parked, false);
 	if (ret) {
@@ -940,9 +982,8 @@ static int ane_h16_session_wake(void *ctx, bool *held)
 
 /*
  * Runtime suspend after the autosuspend delay: drain in-flight requests,
- * power down the five domains and explicit DART holds, and leave the session
- * closed and parked. Returning 0 drops the DART device links so all three
- * ANE IOMMUs and ANE_SYS power off until the next request.
+ * release the engine and DART references, and leave the session parked.
+ * Returning 0 lets runtime PM suspend the DART suppliers.
  */
 int ane_h16_backend_runtime_suspend(struct device *dev)
 {
@@ -982,6 +1023,7 @@ int ane_h16_backend_runtime_suspend(struct device *dev)
 			return -EBUSY;
 		}
 	}
+	ane_h16_idle_hold_sys(h);
 	ane_h16_power_down(h);
 	WRITE_ONCE(h->parked, true);
 	WRITE_ONCE(h->session.parked, true);
@@ -1047,9 +1089,11 @@ static int ane_h16_sleep_prepare(struct ane_h16_device *h)
 	int ret;
 
 	guard(mutex)(&ane_h16_lock);
-	/* Parked: already off, with nothing to stop. */
-	if (h->parked)
+	/* A parked engine has already stopped. Release its runtime-only hold. */
+	if (h->parked) {
+		ane_h16_idle_put_sys(h);
 		return 0;
+	}
 	/*
 	 * A peer's firmware may still ring the engine: the ISP detaches at its
 	 * own PM_SUSPEND_PREPARE, which runs first. One that is still attached
@@ -3356,6 +3400,7 @@ void ane_h16_backend_remove(struct platform_device *pdev)
 	 */
 	scoped_guard(mutex, &ane_h16_lock) {
 		keep = h->boot.ran || h->pinned;
+		ane_h16_idle_put_sys(h);
 		if (h->rpm_enabled) {
 			if (h->rpm_held) {
 				h->rpm_held = false;

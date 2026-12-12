@@ -19,10 +19,14 @@ MOCK = r"""
 
 #define READ_ONCE(x) (x)
 #define guard(x) (void)
-struct device { int refs, error, gets; };
+#define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
+#define lockdep_assert_held(x) ((void)(x))
+struct device { int refs, error, gets; void *pm_domain; };
 struct platform { bool sys_parent; };
 struct ane_h16_device {
-	struct device *dev, *power[1];
+	struct device *dev, *power[1], *dart[3];
+	unsigned int powered;
+	bool idle_sys_held;
 	struct { struct platform *soc; } boot;
 	struct { bool quarantined; } session;
 	bool parked, in_sleep, rpm_enabled;
@@ -49,6 +53,12 @@ static int apple_pmgr_ps_verify_state(struct device *dev, bool on)
 	assert(dev == &sys && on && sys.refs);
 	checks++;
 	return verify_error;
+}
+
+static void pm_runtime_get_noresume(struct device *dev)
+{
+	assert(dev->refs > 0);
+	dev->refs++;
 }
 
 static void pm_runtime_put_sync(struct device *dev)
@@ -93,8 +103,52 @@ static void run(bool rpm, bool parent, int power, int verify, int resume, int ex
 	assert(!engine.refs);
 }
 
+static void test_idle(void)
+{
+	struct device dart[3] = {};
+	struct ane_h16_device h = {
+		.dev = &engine, .power = { &sys }, .boot.soc = &soc,
+		.dart = { dart, dart + 1, dart + 2 },
+	};
+	int domain;
+
+	soc.sys_parent = false;
+	sys = (struct device){ .refs = 1 };
+	ane_h16_idle_hold_sys(&h);
+	assert(!h.idle_sys_held);
+	h.powered = 1;
+	ane_h16_idle_hold_sys(&h);
+	assert(!h.idle_sys_held);
+	sys.pm_domain = &domain;
+	for (unsigned int i = 0; i < ARRAY_SIZE(dart); i++) {
+		ane_h16_idle_hold_sys(&h);
+		assert(!h.idle_sys_held && sys.refs == 1);
+		dart[i].pm_domain = &domain;
+	}
+	soc.sys_parent = true;
+	ane_h16_idle_hold_sys(&h);
+	assert(!h.idle_sys_held && sys.refs == 1);
+	soc.sys_parent = false;
+
+	for (int i = 0; i < 100; i++) {
+		ane_h16_idle_hold_sys(&h);
+		ane_h16_idle_hold_sys(&h);
+		assert(h.idle_sys_held && sys.refs == 2);
+		pm_runtime_put_sync(&sys); /* Engine drops its active reference. */
+		assert(sys.refs == 1);
+		if (i % 2) /* New power-up, or system sleep while parked. */
+			assert(!pm_runtime_resume_and_get(&sys));
+		ane_h16_idle_put_sys(&h);
+		ane_h16_idle_put_sys(&h);
+		assert(!h.idle_sys_held && sys.refs == i % 2);
+		if (!sys.refs)
+			assert(!pm_runtime_resume_and_get(&sys));
+	}
+}
+
 int main(void)
 {
+	test_idle();
 	run(true, false, 0, 0, 0, 0);
 	run(true, false, -EIO, 0, 0, -EIO);
 	run(true, false, 0, -ETIMEDOUT, 0, -ETIMEDOUT);
@@ -113,16 +167,21 @@ int main(void)
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--mutation", choices=("direct-resume", "lost-put", "ignore-timeout"))
+    parser.add_argument("--mutation", choices=("direct-resume", "lost-put", "ignore-timeout",
+                                             "leak-idle", "wrong-parent", "partial-match"))
     mutation = parser.parse_args().mutation
     src = SOURCE.read_text()
     start = src.index("static int ane_h16_runtime_get(")
     end = src.index("\n}", src.index("static int ane_h16_session_wake(", start)) + 2
-    unit = src[start:end]
+    helpers = src[src.index("static void ane_h16_idle_hold_sys("):src.index("static void ane_h16_unpark(")]
+    unit = helpers + src[start:end]
     if mutation:
         old, new = {
             "direct-resume": ("ret = ane_h16_runtime_get(h);",
                               "ret = pm_runtime_resume_and_get(h->dev);"),
+            "leak-idle": ("pm_runtime_put_sync(h->power[0]);", ""),
+            "wrong-parent": ("!h->powered || h->boot.soc->sys_parent", "!h->powered"),
+            "partial-match": ("i < ARRAY_SIZE(h->dart)", "i < ARRAY_SIZE(h->dart) - 1"),
             "lost-put": ("pm_runtime_put_sync(sys);", ""),
             "ignore-timeout": ("ret == -EOPNOTSUPP", "ret < 0"),
         }[mutation]

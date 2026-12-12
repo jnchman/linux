@@ -242,7 +242,8 @@ ASAHI_TESTS = {
     'ane-tm-transient-fault-tests.py': [([], PASS),
                                         (['--old-ref', 'b50066848322c6799c1433ee3a358aab2e9faabb'], PASS)],
     'ane-runtime-supplier-tests.py': [([], PASS)]
-        + mutations('--mutation', ('direct-resume', 'lost-put', 'ignore-timeout'), []),
+        + mutations('--mutation', ('direct-resume', 'lost-put', 'ignore-timeout',
+                                   'leak-idle', 'wrong-parent', 'partial-match'), []),
     'ane-fw-cold-peer-detach-tests.py': [([], PASS),
                                          (['--mutation', 'skip-quiesce'], KILL),
                                          (['--mutation', 'skip-sync-irq'], KILL),

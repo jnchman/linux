@@ -1022,6 +1022,9 @@ static int dcp_set_brightness(struct backlight_device *bd)
 		if (!ret)
 			ret = dcp_bl_request(state, bd->props.brightness, blank,
 					     suspended && !keep);
+		/* The request cleared the resume marker while suspend was masked. */
+		if (!ret && keep)
+			state->wake_resume_pending = true;
 		/* The core stores a write before calling us. Undo refused v27 writes too. */
 		if (!ret || v27)
 			bd->props.brightness = state->target;

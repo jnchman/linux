@@ -398,6 +398,46 @@ static void present(struct dcp_backlight_state *s, u32 expected)
     assert(dcp_bl_complete(s, p.sequence, true) && s->actual == expected);
 }
 
+static void inherited_resume(bool firmware, bool blank, bool toggle, bool early)
+{
+    struct apple_dcp d = {.fw_compat = DCP_FIRMWARE_V_27_0, .brightness.maximum = 500};
+    struct dcp_backlight_state *s = &d.backlight.state;
+    struct backlight_device *bd = &registered;
+
+    assert(!dcp_bl_init(s, 500, true, 4, false, 0));
+    assert(!dcp_bl_set_minimum(s, 10));
+    s->fade = true;
+    assert(!dcp_backlight_register(&d));
+    if (blank) {
+        bd->props.state = BL_CORE_FBBLANK;
+        assert(!dcp_set_brightness(bd));
+        present(s, 0);
+    }
+    firmware_sleep = firmware;
+    bd->props.state |= BL_CORE_SUSPENDED;
+    assert(!dcp_set_brightness(bd));
+    if (toggle) {
+        blank = !blank;
+        bd->props.state ^= BL_CORE_FBBLANK;
+        assert(!dcp_set_brightness(bd));
+    }
+    assert(s->target == 4 && bd->props.brightness == 4);
+    if (early) {
+        assert(!dcp_bl_dpms(s, false));
+        present(s, 0);
+        assert(dcp_backlight_wake_lit(&d) == (blank ? 0 : 4));
+        present(s, blank ? 0 : 4);
+    }
+    bd->props.state &= ~BL_CORE_SUSPENDED;
+    assert(!dcp_set_brightness(bd));
+    assert(s->target == 4 && bd->props.brightness == 4);
+    assert(dcp_bl_effective(s) == (blank ? 0 : 4));
+    /* Only the matching resume is exempt from the request floor. */
+    assert(!backlight_device_set_brightness(bd, 4));
+    assert(s->target == 10 && bd->props.brightness == 10);
+    assert(!d.backlight.lock && !bd->ops_lock);
+}
+
 int main(int argc, char **argv)
 {
     struct apple_dcp d = {.fw_compat = DCP_FIRMWARE_V_27_0, .brightness.maximum = 500};
@@ -440,6 +480,8 @@ int main(int argc, char **argv)
         bd->props.state = 0;
         assert(!dcp_set_brightness(bd));
         present(s, 120);
+        for (unsigned i = 0; i < 16; i++)
+            inherited_resume(i & 8, i & 4, i & 2, i & 1);
     } else if (!strcmp(argv[1], "blank")) {
         for (int fb = 0; fb < 2; fb++) {
             bd->props.power = fb ? BACKLIGHT_POWER_ON : BACKLIGHT_POWER_OFF;

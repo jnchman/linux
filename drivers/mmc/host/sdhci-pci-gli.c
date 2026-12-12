@@ -2040,8 +2040,10 @@ static int sdhci_pci_gli_resume(struct sdhci_pci_chip *chip)
 		/* Start with the restored INTx IRQ as at probe, in case MSI fails. */
 		host->irq = chip->pdev->irq;
 		gli_pcie_enable_msi(slot);
-		if (host->irq <= 0)
+		if (host->irq <= 0) {
+			host->irq = IRQ_NOTCONNECTED;
 			return -ENXIO;
+		}
 	}
 
 	return sdhci_pci_resume_host(chip);

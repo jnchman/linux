@@ -160,6 +160,7 @@ def main():
         ('lifecycle', 'dispatcher-scope', lifecycle.dispatcher, ((),), ()),
     ]
     tests.append(('display', 'hdmi-frl-service', display.hdmi_converter, ((),), ()))
+    tests.append(('display', 'hdmi-bt2020-catalog', display.hdmi_colors, ((),), ()))
     transaction_tests = transaction.controls(root) + accounting.controls(root)
     tests.extend(('lifecycle', name, lambda r, u=unit: u, cases, flags)
                  for name, unit, cases, flags in transaction_tests)

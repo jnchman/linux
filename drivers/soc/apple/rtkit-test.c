@@ -1101,6 +1101,98 @@ static void rtk_test_crashlog_report_only(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ctx->crashed_fourcc, APPLE_RTKIT_CRASHLOG_HEADER_FOURCC);
 }
 
+/* A CLHE header, a Ctim section with a timestamp and the closing CLHE. */
+static const u32 rtk_test_crashlog[] = {
+	APPLE_RTKIT_CRASHLOG_HEADER_FOURCC, 0, 72, 0, 0, 0, 0, 0,
+	0x4374696d, 0, 0, 24, 1234, 0,
+	APPLE_RTKIT_CRASHLOG_HEADER_FOURCC, 0, 0, 16,
+};
+
+static void rtk_test_crashlog_failed_echo(struct kunit *test)
+{
+	struct rtk_test_ctx *ctx = test->priv;
+	u64 msg = rtk_test_buffer_request(APPLE_RTKIT_CRASHLOG_CRASH, SZ_4K, 0x7000);
+
+	ctx->ops.flags |= APPLE_RTKIT_COPROC_PLACES_BUFFERS;
+	ctx->prefill = rtk_test_crashlog;
+	ctx->prefill_len = sizeof(rtk_test_crashlog);
+	ctx->send_ret = -ETIMEDOUT;
+	apple_rtkit_rx_dispatch(ctx->rtk, APPLE_RTKIT_EP_CRASHLOG, msg, false, 0);
+
+	KUNIT_EXPECT_EQ(test, ctx->n_sent, 1U);
+	rtk_test_expect_sent(test, 0, APPLE_RTKIT_EP_CRASHLOG, msg);
+	KUNIT_EXPECT_EQ(test, ctx->n_crashed, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->crashed_size, SZ_4K);
+	KUNIT_EXPECT_EQ(test, ctx->crashed_fourcc, APPLE_RTKIT_CRASHLOG_HEADER_FOURCC);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&ctx->rtk->crashlog_late_work));
+}
+
+static void rtk_test_crashlog_startup_timeout(struct kunit *test)
+{
+	struct rtk_test_ctx *ctx = test->priv;
+	struct apple_rtkit *rtk = ctx->rtk;
+	u64 msg = rtk_test_buffer_request(APPLE_RTKIT_CRASHLOG_CRASH, SZ_4K, 0x7000);
+
+	/* A log left over from an earlier session is not a crash notification. */
+	set_bit(APPLE_RTKIT_EP_CRASHLOG, rtk->endpoints);
+	ctx->ops.flags |= APPLE_RTKIT_COPROC_PLACES_BUFFERS;
+	ctx->prefill = rtk_test_crashlog;
+	ctx->prefill_len = sizeof(rtk_test_crashlog);
+	ctx->send_ret = -ETIMEDOUT;
+	apple_rtkit_crashlog_rx(rtk, msg);
+	KUNIT_EXPECT_EQ(test, rtk->crashlog_buffer.size, 0U);
+	KUNIT_EXPECT_EQ(test, ctx->n_destroy, 1U);
+
+	ctx->send_ret = 0;
+	apple_rtkit_crashlog_rx(rtk, msg);
+	KUNIT_EXPECT_EQ(test, ctx->n_sent, 2U);
+	KUNIT_EXPECT_EQ(test, rtk->crashlog_buffer.size, SZ_4K);
+	KUNIT_EXPECT_FALSE(test, rtk->crashed);
+	KUNIT_EXPECT_EQ(test, ctx->n_crashed, 0U);
+}
+
+static void rtk_test_crashlog_map_retry(struct kunit *test)
+{
+	struct rtk_test_ctx *ctx = test->priv;
+	struct apple_rtkit *rtk = ctx->rtk;
+	u64 msg = rtk_test_buffer_request(APPLE_RTKIT_CRASHLOG_CRASH, SZ_4K, 0x7000);
+
+	ctx->setup_ret = -ENOMEM;
+	apple_rtkit_crashlog_rx(rtk, msg);
+	KUNIT_ASSERT_EQ(test, ctx->n_crashed, 1U);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&rtk->crashlog_late_work));
+
+	ctx->setup_ret = 0;
+	apple_rtkit_crashlog_rx(rtk, msg);
+	KUNIT_ASSERT_EQ(test, rtk->crashlog_buffer.size, SZ_4K);
+	KUNIT_EXPECT_EQ(test, ctx->n_crashed, 1U);
+	KUNIT_ASSERT_TRUE(test, delayed_work_pending(&rtk->crashlog_late_work));
+
+	/* Firmware writes the log without sending another notice. */
+	memcpy(rtk->crashlog_buffer.buffer, rtk_test_crashlog, sizeof(rtk_test_crashlog));
+	flush_delayed_work(&rtk->crashlog_late_work);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&rtk->crashlog_late_work));
+	KUNIT_EXPECT_EQ(test, ctx->n_crashed, 1U);
+}
+
+static void rtk_test_crashlog_poll_budget(struct kunit *test)
+{
+	struct rtk_test_ctx *ctx = test->priv;
+	struct apple_rtkit *rtk = ctx->rtk;
+	u64 msg = rtk_test_buffer_request(APPLE_RTKIT_CRASHLOG_CRASH, SZ_4K, 0x7000);
+
+	apple_rtkit_crashlog_rx(rtk, msg);
+	rtk->crashlog_late_polls = APPLE_RTKIT_CRASHLOG_LATE_POLLS - 1;
+	apple_rtkit_crashlog_rx(rtk, msg);
+	flush_delayed_work(&rtk->crashlog_late_work);
+	KUNIT_EXPECT_EQ(test, rtk->crashlog_late_polls, APPLE_RTKIT_CRASHLOG_LATE_POLLS);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&rtk->crashlog_late_work));
+
+	apple_rtkit_crashlog_rx(rtk, msg);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&rtk->crashlog_late_work));
+	KUNIT_EXPECT_EQ(test, ctx->n_crashed, 1U);
+}
+
 static void rtk_test_crashlog_unreadable(struct kunit *test)
 {
 	struct rtk_test_ctx *ctx = test->priv;
@@ -1724,6 +1816,10 @@ static struct kunit_case apple_rtkit_test_cases[] = {
 	KUNIT_CASE(rtk_test_coreanalytics_rx),
 	KUNIT_CASE(rtk_test_crashlog_handshake_then_crash),
 	KUNIT_CASE(rtk_test_crashlog_report_only),
+	KUNIT_CASE(rtk_test_crashlog_failed_echo),
+	KUNIT_CASE(rtk_test_crashlog_startup_timeout),
+	KUNIT_CASE(rtk_test_crashlog_map_retry),
+	KUNIT_CASE(rtk_test_crashlog_poll_budget),
 	KUNIT_CASE(rtk_test_crashlog_unreadable),
 	KUNIT_CASE(rtk_test_crashlog_duplicate),
 	KUNIT_CASE(rtk_test_crashlog_no_mapping),

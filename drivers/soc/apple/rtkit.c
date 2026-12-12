@@ -661,6 +661,26 @@ static bool apple_rtkit_buffer_fits(u8 ep, const struct apple_rtkit_shmem *bfr)
 	       FIELD_FIT(APPLE_RTKIT_BUFFER_REQUEST_SIZE, bfr->size >> 12);
 }
 
+/* An inherited or undiscovered endpoint has no startup handshake left to do. */
+static bool apple_rtkit_crashlog_is_report(struct apple_rtkit *rtk)
+{
+	return rtk->crashlog_inherited ||
+	       !test_bit(APPLE_RTKIT_EP_CRASHLOG, rtk->endpoints);
+}
+
+static int apple_rtkit_ack_placed_buffer(struct apple_rtkit *rtk, u8 ep, u64 msg)
+{
+	int err = apple_rtkit_send_message(rtk, ep, msg, NULL, false);
+
+	/* A failed echo cannot invalidate a report the co-processor already wrote. */
+	if (err && ep == APPLE_RTKIT_EP_CRASHLOG && apple_rtkit_crashlog_is_report(rtk) &&
+	    (rtk->crashlog_buffer.buffer || rtk->crashlog_buffer.iomem)) {
+		dev_err(rtk->dev, "RTKit: failed to acknowledge crash report (%d)\n", err);
+		return 0;
+	}
+	return err;
+}
+
 static int apple_rtkit_common_rx_get_buffer(struct apple_rtkit *rtk,
 					    struct apple_rtkit_shmem *buffer,
 					    u8 ep, u64 msg)
@@ -776,17 +796,16 @@ reply:
 			reply |= FIELD_PREP(APPLE_RTKIT_BUFFER_REQUEST_IOVA,
 					    buffer->iova);
 		}
+		err = apple_rtkit_send_message(rtk, ep, reply, NULL, false);
 	} else if (apple_rtkit_coproc_places_buffers(rtk) ||
 		   (apple_rtkit_firmware_owns_crashlog(rtk) &&
 		    ep == APPLE_RTKIT_EP_CRASHLOG)) {
-		/* acknowledge the co-processor's own buffer with its request */
-		reply = msg;
+		err = apple_rtkit_ack_placed_buffer(rtk, ep, msg);
 	} else {
 		return 0;
 	}
 
 	/* A failed mailbox send wrote neither word. Keep any previously advertised buffer. */
-	err = apple_rtkit_send_message(rtk, ep, reply, NULL, false);
 	if (!err)
 		return 0;
 	if (!live)
@@ -1063,7 +1082,7 @@ static int apple_rtkit_crashlog_map(struct apple_rtkit *rtk, u64 msg)
 	bfr->is_mapped = true;
 	rtk->crashlog_placed = true;
 
-	ret = apple_rtkit_send_message(rtk, APPLE_RTKIT_EP_CRASHLOG, msg, NULL, false);
+	ret = apple_rtkit_ack_placed_buffer(rtk, APPLE_RTKIT_EP_CRASHLOG, msg);
 	if (ret)
 		apple_rtkit_free_buffer(rtk, bfr);
 	return ret;
@@ -1135,15 +1154,8 @@ static void apple_rtkit_crashlog_rx(struct apple_rtkit *rtk, u64 msg)
 {
 	u8 type = FIELD_GET(APPLE_RTKIT_SYSLOG_TYPE, msg);
 	u8 *bfr __free(kfree) = NULL;
-	/*
-	 * An undiscovered crashlog endpoint was never started, so the
-	 * co-processor was never asked for a buffer and, as in an inherited
-	 * session, a message there can only be a crash report. Firmware that
-	 * leaves this endpoint out of its map still reports crashes on it,
-	 * with a buffer of its own.
-	 */
-	bool reports_crash = rtk->crashlog_inherited ||
-			     !test_bit(APPLE_RTKIT_EP_CRASHLOG, rtk->endpoints);
+	bool reports_crash = apple_rtkit_crashlog_is_report(rtk);
+	bool new_buffer = !rtk->crashlog_buffer.size;
 	bool await_log = false;
 
 	if (type != APPLE_RTKIT_CRASHLOG_CRASH) {
@@ -1159,31 +1171,19 @@ static void apple_rtkit_crashlog_rx(struct apple_rtkit *rtk, u64 msg)
 	 * itself, or whose firmware owns it, takes the path below, which also reads a
 	 * log written later (apple_rtkit_maps_placed_crashlog()).
 	 */
-	if (!rtk->crashlog_buffer.size && !test_bit(APPLE_RTKIT_EP_CRASHLOG, rtk->endpoints) &&
+	if (new_buffer && !test_bit(APPLE_RTKIT_EP_CRASHLOG, rtk->endpoints) &&
 	    apple_rtkit_maps_placed_crashlog(rtk)) {
 		int ret = apple_rtkit_crashlog_map(rtk, msg);
 
 		dev_err(rtk->dev, "RTKit: co-processor has crashed: crash log buffer at %#llx %s (%d)\n",
 			FIELD_GET(APPLE_RTKIT_BUFFER_REQUEST_IOVA, msg),
 			ret ? "not mapped" : "mapped, waiting for its log", ret);
-		if (!rtk->crashed) {
-			if (READ_ONCE(rtk->ans_hold))
-				apple_rtkit_ans_fail(rtk, -EIO);
-			rtk->crashed = true;
-			apple_sleep_coproc_crashed(rtk->dev);
-			if (rtk->ops->crashed)
-				rtk->ops->crashed(rtk->cookie, NULL, 0);
-		}
-		/* The log follows the acknowledgment, maybe with no message after it. */
-		if (!ret) {
-			rtk->crashlog_late_polls = 0;
-			queue_delayed_work(rtk->wq, &rtk->crashlog_late_work,
-					   msecs_to_jiffies(APPLE_RTKIT_CRASHLOG_LATE_POLL_MS));
-		}
-		return;
+		/* The log may follow the acknowledgment without another message. */
+		await_log = !ret;
+		goto crashed;
 	}
 
-	if (!rtk->crashlog_buffer.size) {
+	if (new_buffer) {
 		if (apple_rtkit_common_rx_get_buffer(rtk, &rtk->crashlog_buffer,
 						     APPLE_RTKIT_EP_CRASHLOG, msg))
 			goto no_buffer;
@@ -1235,16 +1235,7 @@ static void apple_rtkit_crashlog_rx(struct apple_rtkit *rtk, u64 msg)
 			"RTKit: Couldn't allocate crashlog shadow buffer\n");
 	}
 
-	/* Its driver heard of the crash when the buffer was asked for. */
-	if (rtk->crashed)
-		return;
-	if (READ_ONCE(rtk->ans_hold))
-		apple_rtkit_ans_fail(rtk, -EIO);
-	rtk->crashed = true;
-	apple_sleep_coproc_crashed(rtk->dev);
-	if (rtk->ops->crashed)
-		rtk->ops->crashed(rtk->cookie, bfr, bfr ? rtk->crashlog_buffer.size : 0);
-	return;
+	goto crashed;
 
 no_buffer:
 	/* Otherwise this was a buffer request that could not be served. */
@@ -1260,20 +1251,21 @@ no_log:
 	 * A co-processor whose crashlog endpoint was never discovered or
 	 * started (the external DCP on T6050) requests the buffer only when
 	 * it crashes, and writes the log after receiving it. Read the log once
-	 * it is there, rather than dropping it.
+	 * it is there. A retry may supply the first mapping, but another
+	 * notice for the same buffer must not restart the poll budget.
 	 */
-	await_log = !test_bit(APPLE_RTKIT_EP_CRASHLOG, rtk->endpoints);
+	await_log = !test_bit(APPLE_RTKIT_EP_CRASHLOG, rtk->endpoints) &&
+		    (!rtk->crashed || new_buffer);
 
 crashed:
-	/* Another notice may arrive while the first one's late log is pending. */
-	if (rtk->crashed)
-		return;
-	if (READ_ONCE(rtk->ans_hold))
-		apple_rtkit_ans_fail(rtk, -EIO);
-	rtk->crashed = true;
-	apple_sleep_coproc_crashed(rtk->dev);
-	if (rtk->ops->crashed)
-		rtk->ops->crashed(rtk->cookie, NULL, 0);
+	if (!rtk->crashed) {
+		if (READ_ONCE(rtk->ans_hold))
+			apple_rtkit_ans_fail(rtk, -EIO);
+		rtk->crashed = true;
+		apple_sleep_coproc_crashed(rtk->dev);
+		if (rtk->ops->crashed)
+			rtk->ops->crashed(rtk->cookie, bfr, bfr ? rtk->crashlog_buffer.size : 0);
+	}
 
 	if (await_log) {
 		rtk->crashlog_late_polls = 0;

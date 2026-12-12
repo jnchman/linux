@@ -417,12 +417,31 @@ static void ave_recovery_complete_pending_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, ave_complete_pending_consume(&cp, 999, 9));
 }
 
+static void ave_recovery_device_reset_test(struct kunit *test)
+{
+	struct ave_complete_pending pending[2] = {};
+	struct ave_recovery_history history[2] = {};
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(pending); i++)
+		KUNIT_ASSERT_TRUE(test, ave_complete_pending_push(&pending[i], 10, 9));
+	for (i = 0; i < AVE_RECOVERY_ATTEMPTS; i++)
+		KUNIT_EXPECT_TRUE(test, ave_recovery_allow(&history[0], 100));
+	KUNIT_EXPECT_FALSE(test, ave_recovery_allow(&history[0], 100));
+	KUNIT_EXPECT_TRUE(test, ave_recovery_allow(&history[1], 100));
+	ave_complete_pending_reset(&pending[0]);
+	KUNIT_EXPECT_FALSE(test, ave_complete_pending_consume(&pending[0], 10, 9));
+	KUNIT_EXPECT_TRUE(test, ave_complete_pending_consume(&pending[1], 10, 9));
+	KUNIT_EXPECT_FALSE(test, ave_complete_pending_consume(&pending[1], 10, 9));
+}
+
 static struct kunit_case ave_recovery_cases[] = {
 	KUNIT_CASE(ave_recovery_witness_dart_test),
 	KUNIT_CASE(ave_recovery_strict_dart_bank_test),
 	KUNIT_CASE(ave_recovery_dart2_pte_test),
 	KUNIT_CASE(ave_recovery_t6031_translation_test),
 	KUNIT_CASE(ave_recovery_reply_freshness_test),
+	KUNIT_CASE(ave_recovery_device_reset_test),
 	KUNIT_CASE(ave_recovery_complete_pending_test),
 	KUNIT_CASE(ave_recovery_domain_test),
 	KUNIT_CASE(ave_recovery_limit_test),

@@ -2488,6 +2488,72 @@ static void apr_test_unbind_drains_ring(struct kunit *test)
 	apr_kunit_vb2_release_mem(enc_dst);
 }
 
+KUNIT_DEFINE_ACTION_WRAPPER(apr_test_release_mem, apr_kunit_vb2_release_mem, struct apr_vb2_mem *)
+
+static void apr_test_independent_rings(struct kunit *test)
+{
+	struct apr_test_hw_state *st;
+	struct apr_vb2_mem *dst[2];
+	struct device *dev[2];
+	struct apr_dev *apr[2];
+	unsigned int i;
+
+	st = kunit_kzalloc(test, sizeof(*st), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, st);
+	test->priv = st;
+	kunit_activate_static_stub(test, apr_read, apr_test_stub_read);
+	kunit_activate_static_stub(test, apr_write, apr_test_stub_write);
+	kunit_activate_static_stub(test, apr_hw_reset, apr_test_stub_reset);
+	kunit_activate_static_stub(test, apr_complete, apr_test_stub_complete);
+
+	/* Finish all fallible setup before either job pins memory and power. */
+	for (i = 0; i < ARRAY_SIZE(apr); i++) {
+		int ret;
+
+		dev[i] = kunit_device_register(test, i ? "apr-peer" : "apr-first");
+		KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev[i]);
+		apr[i] = apr_kunit_alloc_dev(dev[i], NULL);
+		KUNIT_ASSERT_NOT_NULL(test, apr[i]);
+		ret = kunit_add_action_or_reset(test, apr_test_free_dev_action, apr[i]);
+		KUNIT_ASSERT_EQ(test, ret, 0);
+		dst[i] = apr_kunit_alloc_mem(false, false);
+		KUNIT_ASSERT_NOT_NULL(test, dst[i]);
+		ret = kunit_add_action_or_reset(test, apr_test_release_mem, dst[i]);
+		KUNIT_ASSERT_EQ(test, ret, 0);
+		apr_kunit_set_watchdog_state(apr[i], true, false, false);
+		apr_kunit_set_ring_ptrs(apr[i], APR_ENCODE_DESC_BYTES, 0, 1,
+					jiffies - 10 * HZ);
+	}
+	KUNIT_ASSERT_PTR_NE(test, dst[0], dst[1]);
+
+	/* The same encode ID and ring offset are outstanding on both engines. */
+	for (i = 0; i < ARRAY_SIZE(apr); i++)
+		apr_kunit_queue_job(apr[i], false, 0, APR_ENCODE_DESC_BYTES, NULL,
+				    dst[i], NULL);
+
+	for (i = ARRAY_SIZE(apr); i > 0; i--) {
+		unsigned int jobs;
+		int outstanding;
+
+		st->irq_status = APR_IRQ_DONE;
+		st->ring_tail = APR_ENCODE_DESC_BYTES;
+		st->st1 = FIELD_PREP(APR_ST1_DONE_ID, 0);
+		apr_kunit_run_watchdog(apr[i - 1]);
+		apr_kunit_run_watchdog(apr[i - 1]);
+		KUNIT_EXPECT_EQ(test, st->completions, 3 - i);
+		KUNIT_EXPECT_EQ(test, st->completion_errs[2 - i], 0);
+		KUNIT_EXPECT_EQ(test, st->reset_calls, 0U);
+		KUNIT_EXPECT_EQ(test, apr_kunit_mem_refs(dst[i - 1]), 1U);
+		KUNIT_EXPECT_EQ(test, atomic_read(&dev[i - 1]->power.usage_count), 0);
+		apr_kunit_get_quarantine_state(apr[0], NULL, NULL, &jobs, &outstanding,
+					       NULL, NULL, NULL, 0);
+		KUNIT_EXPECT_EQ(test, jobs, i - 1);
+		KUNIT_EXPECT_EQ(test, outstanding, i - 1);
+		KUNIT_EXPECT_EQ(test, apr_kunit_mem_refs(dst[0]), i);
+		KUNIT_EXPECT_EQ(test, atomic_read(&dev[0]->power.usage_count), i - 1);
+	}
+}
+
 static void apr_test_suspend_cancels_watchdog_and_unwinds(struct kunit *test)
 {
 	struct apr_test_hw_state *st;
@@ -2592,6 +2658,7 @@ static struct kunit_case apr_test_cases[] = {
 	KUNIT_CASE(apr_test_watchdog_failed_reset_quarantines_dma),
 	KUNIT_CASE(apr_test_watchdog_failed_reset_parks_open_jobs),
 	KUNIT_CASE(apr_test_unbind_drains_ring),
+	KUNIT_CASE(apr_test_independent_rings),
 	KUNIT_CASE(apr_test_suspend_cancels_watchdog_and_unwinds),
 	{}
 };

@@ -689,17 +689,18 @@ static int ane_h16_sys_cycle(struct ane_h16_device *h)
 }
 
 /*
- * After the engine is powered up again: on a SoC whose ANE DARTs lose SID0's
- * translation registers with the engine (dart_reattach), attaching the
- * retained domain again rewrites them from its page tables and synchronizes
- * the TLBs, as the H17 cold path does. The DART devices' own runtime resume
- * runs before the ANE domains are up, so it cannot restore them there.
+ * A direct ANE_SYS cycle resets the DARTs behind runtime PM's back:
+ * the devices stay active and will not run their resume callbacks.
+ * Reinstall SID0 from the retained page tables before releasing the CPU.
+ * Some platforms also need this after cycling only the engine domains.
  */
-static int ane_h16_dart_reattach(struct ane_h16_device *h)
+static int ane_h16_dart_reattach(struct ane_h16_device *h, bool sys_cycled)
 {
 	int ret;
 
-	if (!h->boot.soc->dart_reattach || !h->attached)
+	if (!h->attached)
+		return -ENODEV;
+	if (!sys_cycled && !h->boot.soc->dart_reattach)
 		return 0;
 	iommu_detach_device(h->domain, h->dev);
 	ret = iommu_attach_device(h->domain, h->dev);
@@ -715,6 +716,7 @@ static int ane_h16_power_cycle(struct ane_h16_device *h, bool verify)
 	struct ane_h16_boot *b = &h->boot;
 	size_t size = b->soc->preload_size[1];
 	unsigned int offs[ARRAY_SIZE(h->genpd)], i;
+	bool sys_cycled = false;
 	void *live;
 	int ret;
 
@@ -739,10 +741,11 @@ static int ane_h16_power_cycle(struct ane_h16_device *h, bool verify)
 			ret = ane_h16_power_up(h) ?: ret;
 			return ret;
 		}
+		sys_cycled = true;
 	}
 	ret = ane_h16_power_up(h);
 	if (!ret)
-		ret = ane_h16_dart_reattach(h);
+		ret = ane_h16_dart_reattach(h, sys_cycled);
 	if (!ret)
 		ret = ane_h16_dapf(b, true);
 	if (!ret)

@@ -150,6 +150,7 @@ def main():
         ('lifecycle', 'firmware-provider', lifecycle.firmware, ((),), ()),
         ('lifecycle', 'readiness', lifecycle.readiness, ((),), ()),
         ('lifecycle', 'vrr-rejection', lifecycle.vrr, ((),), ()),
+        ('lifecycle', 'v27-adaptive-result', lifecycle.adaptive_result, ((),), ()),
         ('lifecycle', 'power-reply', lifecycle.power_reply, ((),), ()),
         ('lifecycle', 'dispatcher-scope', lifecycle.dispatcher, ((),), ()),
     ]

@@ -3191,8 +3191,7 @@ static int dcp_push_context(struct apple_dcp *dcp, enum dcp_context_id context,
 		dma_wmb();
 	ret = dcp_send_message_ret(dcp, IOMFB_ENDPOINT,
 				       dcpep_msg(context, data_len, offset));
-	if (ret && unwind_on_err && iomfb_uses_queue(dcp) &&
-	    ch->depth == depth + 1) {
+	if (ret && unwind_on_err && ch->depth == depth + 1) {
 		ch->callbacks[depth] = NULL;
 		ch->cookies[depth] = NULL;
 		ch->output[depth] = NULL;
@@ -3208,6 +3207,147 @@ static int dcp_push_context(struct apple_dcp *dcp, enum dcp_context_id context,
 		WRITE_ONCE(dcp->ext26_power_ns, sent ? ktime_get_ns() : 0);
 		WRITE_ONCE(dcp->ext26_power_sent, sent);
 	}
+	return ret;
+}
+
+/*
+ * Keep parameter 15 and the selection which applies it in one transaction.
+ * A late reply owns the saved request, never the next modeset's dcp->mode.
+ */
+struct iomfb_v27_selection {
+	struct iomfb_transaction transaction;
+	struct completion done;
+	struct kref ref;
+	struct dcp_set_digital_out_mode_req mode;
+	u32 minimum;
+	int result;
+	bool adaptive;
+	bool armed;
+	bool expired;
+};
+
+static void iomfb_selection_free(struct kref *ref)
+{
+	kfree(container_of(ref, struct iomfb_v27_selection, ref));
+}
+
+static void iomfb_selection_release(struct iomfb_transaction *transaction)
+{
+	struct iomfb_v27_selection *sel =
+		container_of(transaction, struct iomfb_v27_selection, transaction);
+
+	kref_put(&sel->ref, iomfb_selection_free);
+}
+
+static void iomfb_selection_finish(struct apple_dcp *dcp, struct iomfb_v27_selection *sel,
+				   int result)
+{
+	sel->result = result;
+	complete(&sel->done);
+	/* H17G has no queue to release the receiver's reference. */
+	if (!iomfb_uses_queue(dcp))
+		iomfb_selection_release(&sel->transaction);
+}
+
+static void iomfb_selection_done(struct apple_dcp *dcp, void *out, void *cookie)
+{
+	int ret = !out ? -EIO : get_unaligned_le32(out) ? -EREMOTEIO : 0;
+
+	iomfb_selection_finish(dcp, cookie, ret);
+}
+
+static void iomfb_selection_send(struct apple_dcp *dcp, struct iomfb_v27_selection *sel)
+{
+	int ret;
+
+	if (READ_ONCE(sel->expired)) {
+		iomfb_selection_finish(dcp, sel, -ETIMEDOUT);
+		return;
+	}
+	ret = dcp_push_context(dcp, dcp_call_context(dcp, false),
+			       &dcp->v27_methods[dcpep_set_digital_out_mode],
+			       sizeof(sel->mode), sizeof(u32), &sel->mode,
+			       iomfb_selection_done, sel, true);
+	if (ret)
+		iomfb_selection_finish(dcp, sel, ret);
+}
+
+static void iomfb_adaptive_done(struct apple_dcp *dcp, void *out, void *cookie)
+{
+	struct iomfb_v27_selection *sel = cookie;
+
+	/* The transport prefills an unwritten status with all ones. */
+	if (!out || get_unaligned_le32(out) == U32_MAX) {
+		iomfb_selection_finish(dcp, sel, -EIO);
+		return;
+	}
+	if (get_unaligned_le32(out)) {
+		/* Only a rejected enable on a fixed link can stay fixed. */
+		if (sel->armed || !sel->minimum) {
+			iomfb_selection_finish(dcp, sel, -EOPNOTSUPP);
+			return;
+		}
+		sel->minimum = 0;
+	}
+	iomfb_selection_send(dcp, sel);
+}
+
+static void iomfb_selection_start(struct apple_dcp *dcp, struct iomfb_transaction *transaction)
+{
+	struct iomfb_v27_selection *sel =
+		container_of(transaction, struct iomfb_v27_selection, transaction);
+	struct dcp_set_parameter_dcp param = {
+		.param = 15,
+		.value = { sel->minimum },
+		.count = 3,
+	};
+	int ret;
+
+	if (!sel->adaptive || READ_ONCE(sel->expired)) {
+		iomfb_selection_send(dcp, sel);
+		return;
+	}
+	ret = dcp_push_context(dcp, dcp_call_context(dcp, false),
+			       &dcp->v27_methods[dcpep_set_parameter_dcp],
+			       sizeof(param), sizeof(u32), &param, iomfb_adaptive_done, sel, true);
+	if (ret)
+		iomfb_selection_finish(dcp, sel, ret);
+}
+
+int iomfb_v27_select_mode(struct apple_dcp *dcp, bool adaptive, u32 minimum, bool *vrr)
+{
+	struct iomfb_v27_selection *sel;
+	int ret = 0;
+
+	sel = kzalloc_obj(*sel);
+	if (!sel)
+		return -ENOMEM;
+	sel->transaction.start = iomfb_selection_start;
+	sel->transaction.release = iomfb_selection_release;
+	sel->mode = dcp->mode;
+	sel->armed = dcp->vrr_enabled || dcp->vrr_floor.uncertain;
+	sel->adaptive = adaptive || sel->armed;
+	sel->minimum = minimum;
+	init_completion(&sel->done);
+	kref_init(&sel->ref);
+	kref_get(&sel->ref);
+	if (iomfb_uses_queue(dcp))
+		ret = iomfb_queue(dcp, &sel->transaction);
+	else
+		iomfb_selection_start(dcp, &sel->transaction);
+
+	if (ret) {
+		iomfb_selection_release(&sel->transaction);
+	} else if (!wait_for_completion_timeout(&sel->done, msecs_to_jiffies(8500))) {
+		WRITE_ONCE(sel->expired, true);
+		ret = -ETIMEDOUT;
+	} else {
+		ret = sel->result;
+		if (!ret)
+			*vrr = sel->minimum != 0;
+	}
+	dcp->vrr_floor.uncertain = ret && sel->adaptive;
+	kref_put(&sel->ref, iomfb_selection_free);
 	return ret;
 }
 

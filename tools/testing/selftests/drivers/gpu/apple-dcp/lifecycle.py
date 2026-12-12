@@ -2647,3 +2647,149 @@ int main(void)
     checker = block(desktop, 'static bool iomfb_check_callback_exact_v26_6_desktop(')
     alias = '\n#define iomfb_check_callback_v26_6_desktop iomfb_check_callback_exact_v26_6_desktop\n'
     return prefix + checker + alias + source[start:end] + suffix
+
+def adaptive_result(root):
+    """Run both calls of an unpaired selection, including late callbacks."""
+    apple = root / 'drivers/gpu/drm/apple'
+    source = (apple / 'iomfb.c').read_text()
+    template = (apple / 'iomfb_template.c').read_text()
+    select = source[source.index('struct iomfb_v27_selection {'):source.index('int dcp_push_try(')]
+    branch = block(template, 'if (keep_mode || DCP_FW_NAME(dcp_fw27_keep_panel_mode)')
+    start = template.index(branch)
+    branch = template[start:template.index('#else', start)]
+    return r'''
+#include <assert.h>
+#include <errno.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stddef.h>
+#include <stdlib.h>
+typedef uint32_t u32;
+#define U32_MAX UINT32_MAX
+struct kref { int n; };
+struct completion { unsigned n; };
+struct apple_dcp;
+struct iomfb_transaction {
+    void (*start)(struct apple_dcp *, struct iomfb_transaction *);
+    void (*release)(struct iomfb_transaction *);
+};
+struct dcp_set_digital_out_mode_req { u32 color_mode_id, timing_mode_id; };
+struct dcp_set_parameter_dcp { u32 param, value[8], count; };
+enum { dcpep_set_parameter_dcp, dcpep_set_digital_out_mode };
+struct apple_dcp {
+    bool vrr_enabled;
+    struct { bool uncertain; } vrr_floor;
+    struct dcp_set_digital_out_mode_req mode;
+    int v27_methods[2];
+};
+#define container_of(p,t,m) ((t *)((char *)(p) - offsetof(t,m)))
+#define kzalloc_obj(x) calloc(1, sizeof(x))
+#define kfree(p) do { freed++; free(p); } while (0)
+#define kref_init(k) ((k)->n = 1)
+#define kref_get(k) ((k)->n++)
+#define kref_put(k,f) do { if (!--(k)->n) f(k); } while (0)
+#define init_completion(c) ((c)->n = 0)
+#define complete(c) do { completed++; assert(++(c)->n == 1); } while (0)
+#define wait_for_completion_timeout(c,t) ((c)->n)
+#define READ_ONCE(x) (x)
+#define WRITE_ONCE(x,y) ((x) = (y))
+#define get_unaligned_le32(x) (*(u32 *)(x))
+#define dcp_call_context(d,oob) 0
+#define iomfb_uses_queue(d) queued
+#define DCP_FW_NAME(x) x
+#define dcp_fw27_keep_panel_mode(d) inherit
+#define dcp_peer_modeset_v27(...) peer
+#define dcp_peer_needs_pair_v27(...) false
+static int peer = -EOPNOTSUPP;
+static bool inherit, queued, reject;
+enum reply { OK, REFUSE, EMPTY, UNSENT, LATE, UNWRITTEN };
+static enum reply replies[2];
+static unsigned digital, params, completed, freed;
+static struct iomfb_transaction *pending;
+static void (*late)(struct apple_dcp *, void *, void *);
+static void *saved;
+static int dcp_push_context(struct apple_dcp *d, int ctx, int *method, u32 len, u32 out,
+                            void *in, void (*cb)(struct apple_dcp *, void *, void *),
+                            void *cookie, bool unwind)
+{
+    int which = method - d->v27_methods;
+    enum reply reply = replies[which];
+    u32 status = reply == REFUSE ? 1 : reply == UNWRITTEN ? U32_MAX : 0;
+    assert(unwind && out == 4);
+    if (which) {
+        assert(len == 8 && ++digital == 1);
+    } else {
+        struct dcp_set_parameter_dcp *p = in;
+        assert(len == 40 && p->param == 15 && p->count == 3 && ++params == 1);
+    }
+    if (reply == UNSENT)
+        return -EBUSY;
+    if (reply == LATE) {
+        late = cb;
+        saved = cookie;
+    } else {
+        cb(d, reply == EMPTY ? NULL : &status, cookie);
+    }
+    return 0;
+}
+static int iomfb_queue(struct apple_dcp *d, struct iomfb_transaction *tx)
+{
+    if (reject)
+        return -EBUSY;
+    tx->start(d, tx);
+    if (late)
+        pending = tx;
+    else
+        tx->release(tx);
+    return 0;
+}
+''' + select + r'''
+static int select_mode(struct apple_dcp *dcp, bool vrr, bool keep_mode)
+{
+    struct { bool vrr; u32 min_vrr; } timing = {true, 24U << 16}, *mode = &timing;
+    struct { bool color_mgmt_changed; } state = {0}, *crtc_state = &state;
+    bool paired __attribute__((unused)) = false;
+    int ret;
+    digital = params = completed = freed = 0;
+''' + branch + r'''
+    dcp->vrr_enabled = vrr;
+    return 0;
+}
+int main(void)
+{
+    struct apple_dcp d = {0};
+    for (int q = 0; q < 2; q++)
+    for (int enable = 0; enable < 2; enable++)
+    for (int a = OK; a <= UNWRITTEN; a++)
+    for (int b = OK; b <= UNWRITTEN; b++) {
+        u32 ok = 0;
+        queued = q;
+        d.vrr_enabled = !enable;
+        d.vrr_floor.uncertain = false;
+        replies[0] = a;
+        replies[1] = b;
+        bool issued = a == OK || (enable && a == REFUSE);
+        bool success = issued && b == OK;
+        assert((select_mode(&d, enable, false) == 0) == success);
+        assert(d.vrr_enabled == (success ? enable && a == OK : !enable));
+        if (late) {
+            assert(!freed && !completed);
+            late(&d, &ok, saved);
+            if (pending)
+                pending->release(pending);
+            pending = NULL;
+            late = NULL;
+        }
+        assert(params == 1 && digital == issued && completed == 1 && freed == 1);
+    }
+    reject = true;
+    assert(select_mode(&d, true, false) == -EBUSY && freed == 1 && !completed);
+    assert(!select_mode(&d, false, true) && !digital && !params);
+    inherit = true;
+    assert(!select_mode(&d, false, false) && !digital && !params);
+    inherit = false;
+    peer = -EINVAL;
+    assert(select_mode(&d, true, false) == -EINVAL && !digital && !params);
+    return 0;
+}
+'''

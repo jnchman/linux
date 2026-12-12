@@ -70,6 +70,8 @@ static inline bool dcp_refresh_needs_deadline(u32 rate, bool vrr, bool internal,
  */
 struct dcp_vrr_floor {
 	u32 on, off, sent;
+	/* A failed v27 selection may have left a minimum programmed. */
+	bool uncertain;
 };
 
 /*

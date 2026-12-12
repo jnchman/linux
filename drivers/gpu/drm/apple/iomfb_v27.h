@@ -156,6 +156,7 @@ int dcp_v27_rt_bw_reply(void *out, u32 out_len, const void *in, u32 in_len,
 
 bool iomfb_v27_callback_size_valid(unsigned int tag, u32 input, u32 output);
 void iomfb_firmware_state_cleanup_v27(void *data);
+int iomfb_v27_select_mode(struct apple_dcp *dcp, bool adaptive, u32 minimum, bool *vrr);
 int iomfb_modeset_v27(struct apple_dcp *dcp, struct drm_crtc_state *state);
 void iomfb_flush_v27(struct apple_dcp *dcp, struct drm_crtc *crtc,
 		     struct drm_atomic_commit *commit);

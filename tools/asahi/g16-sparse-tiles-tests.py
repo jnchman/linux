@@ -105,6 +105,7 @@ struct Cfg {
     gpu_hal_generation: u32,
     max_tile_buffer: u32,
     pub supports_few_primitives: bool,
+    pub supports_render_scs: bool,
     pub max_mesh_workgroups: u32,
 }
 
@@ -131,18 +132,19 @@ mod fill_under_test {
     __FILL_FN__
 }
 
-fn mock_gpu(gen: u32) -> Gpu {
+fn mock_gpu(gen: u32, chip_id: u32, supports_render_scs: bool) -> Gpu {
     Gpu {
         cfg: Cfg {
             gpu_generation: gen,
             gpu_variant: b'G',
             gpu_revision: 0x20,
-            chip_id: 0x8132,
+            chip_id,
             num_clusters: 1,
             num_cores_per_cluster: 10,
             gpu_hal_generation: 2,
             max_tile_buffer: hw::sizes::TILE_BUFFER_48K,
             supports_few_primitives: gen >= 16,
+            supports_render_scs,
             max_mesh_workgroups: 0,
         },
         abi: Abi(false),
@@ -153,14 +155,24 @@ fn mock_gpu(gen: u32) -> Gpu {
 
 #[test]
 fn g16_and_g15_advertise_sparse_tiles() {
-    for gen in [15u32, 16u32] {
-        let gpu = mock_gpu(gen);
+    let ray_query = u64::from(uapi::drm_asahi_feature_DRM_ASAHI_FEATURE_RENDER_RAY_QUERY);
+    for (gen, chip_id, supports_render_scs) in [
+        (15, 0x6031, false),
+        (15, 0x8122, true),
+        (16, 0x8132, true),
+    ] {
+        let gpu = mock_gpu(gen, chip_id, supports_render_scs);
         let mut params = uapi::drm_asahi_params_global::default();
         fill_under_test::fill(&gpu, &mut params).expect("fill succeeds");
         assert_ne!(
             params.features & file::DRM_ASAHI_FEATURE_SPARSE_TILES,
             0,
-            "generation {gen} must advertise DRM_ASAHI_FEATURE_SPARSE_TILES"
+            "chip {chip_id:#x} must advertise DRM_ASAHI_FEATURE_SPARSE_TILES"
+        );
+        assert_eq!(
+            params.features & ray_query != 0,
+            supports_render_scs,
+            "chip {chip_id:#x} must gate render ray queries on SCS support"
         );
     }
 }

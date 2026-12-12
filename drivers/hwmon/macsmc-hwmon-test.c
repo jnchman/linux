@@ -7,6 +7,7 @@
  * Included by macsmc-hwmon.c.
  */
 
+#include <kunit/device.h>
 #include <kunit/static_stub.h>
 #include <kunit/test.h>
 
@@ -143,6 +144,138 @@ static void die_test_sensor(struct macsmc_hwmon_sensor *sensor, smc_key key)
 	sensor->die = true;
 }
 
+static void macsmc_hwmon_test_group_members(struct kunit *test)
+{
+	struct macsmc_hwmon_die_group groups[2] = {};
+	struct macsmc_hwmon_sensor sensors[2] = {};
+	struct macsmc_hwmon hwmon = {
+		.temp = { .sensors = sensors, .count = ARRAY_SIZE(sensors) },
+		.groups = groups,
+	};
+	const char *keys[2];
+
+	keys[0] = "Te05";
+	keys[1] = "Tp0n";
+
+	die_test_sensor(&sensors[0], _SMC_KEY("Te05"));
+	die_test_sensor(&sensors[1], _SMC_KEY("Tp0n"));
+	sensors[0].info.flags = APPLE_SMC_READABLE;
+	sensors[1].info.flags = APPLE_SMC_READABLE;
+	KUNIT_EXPECT_FALSE(test, macsmc_hwmon_init_group(&hwmon, "", keys, 2));
+	KUNIT_EXPECT_FALSE(test, macsmc_hwmon_init_group(&hwmon, "Bad\nlabel", keys, 2));
+	KUNIT_EXPECT_FALSE(test, macsmc_hwmon_init_group(&hwmon, "CPU", keys, 0));
+	KUNIT_EXPECT_FALSE(test, macsmc_hwmon_init_group(&hwmon, " ", keys, 2));
+	KUNIT_EXPECT_FALSE(test, macsmc_hwmon_init_group(&hwmon, "CPU", keys, 33));
+	keys[1] = "T";
+	KUNIT_EXPECT_FALSE(test, macsmc_hwmon_init_group(&hwmon, "CPU", keys, 2));
+	keys[1] = "Te05";
+	KUNIT_EXPECT_FALSE(test, macsmc_hwmon_init_group(&hwmon, "CPU", keys, 2));
+	keys[1] = "Tf06";
+	KUNIT_EXPECT_FALSE(test, macsmc_hwmon_init_group(&hwmon, "CPU", keys, 2));
+	keys[1] = "Tp0n";
+	sensors[1].die = false;
+	KUNIT_EXPECT_FALSE(test, macsmc_hwmon_init_group(&hwmon, "CPU", keys, 2));
+	sensors[1].die = true;
+	sensors[1].info.flags |= APPLE_SMC_FUNCTION;
+	KUNIT_EXPECT_FALSE(test, macsmc_hwmon_init_group(&hwmon, "CPU", keys, 2));
+	sensors[1].info.flags = 0;
+	KUNIT_EXPECT_FALSE(test, macsmc_hwmon_init_group(&hwmon, "CPU", keys, 2));
+	sensors[1].info.flags = APPLE_SMC_READABLE;
+	sensors[1].info.size = 2;
+	KUNIT_EXPECT_FALSE(test, macsmc_hwmon_init_group(&hwmon, "CPU", keys, 2));
+	sensors[1].info.size = 4;
+	sensors[1].info.type_code = SMC_KEY(ui32);
+	KUNIT_EXPECT_FALSE(test, macsmc_hwmon_init_group(&hwmon, "CPU", keys, 2));
+	sensors[1].info.type_code = __SMC_KEY('f', 'l', 't', ' ');
+	KUNIT_ASSERT_EQ(test, hwmon.group_count, 0);
+	KUNIT_ASSERT_TRUE(test, macsmc_hwmon_init_group(&hwmon, "CPU", keys, 2));
+	KUNIT_EXPECT_FALSE(test, macsmc_hwmon_init_group(&hwmon, "CPU", keys, 2));
+	KUNIT_EXPECT_EQ(test, hwmon.group_count, 1);
+}
+
+static void macsmc_hwmon_test_group_read(struct kunit *test)
+{
+	struct {
+		struct apple_smc smc;
+		struct macsmc_hwmon_sensor sensors[3];
+		struct macsmc_hwmon_die_group group;
+		struct macsmc_hwmon hwmon;
+	} *ctx;
+	static const char * const keys[] = { "Tp01", "Tp0n" };
+	struct macsmc_hwmon *hwmon;
+	const char *label;
+	long val;
+
+	ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	hwmon = &ctx->hwmon;
+	hwmon->smc = &ctx->smc;
+	hwmon->temp.sensors = ctx->sensors;
+	hwmon->temp.count = ARRAY_SIZE(ctx->sensors);
+	hwmon->groups = &ctx->group;
+	hwmon->dev = kunit_device_register(test, "macsmc-group");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, hwmon->dev);
+	dev_set_drvdata(hwmon->dev, hwmon);
+	die_test_sensor(&ctx->sensors[0], _SMC_KEY("Tp0n"));
+	die_test_sensor(&ctx->sensors[1], _SMC_KEY("Tg0f"));
+	die_test_sensor(&ctx->sensors[2], _SMC_KEY("Tp01"));
+	ctx->sensors[0].info.flags = APPLE_SMC_READABLE;
+	ctx->sensors[2].info.flags = APPLE_SMC_READABLE;
+	strscpy(ctx->sensors[2].label, "SoC die Tp01");
+	KUNIT_ASSERT_TRUE(test, macsmc_hwmon_init_group(hwmon, "CPU", keys, 2));
+	for (int i = 0; i < hwmon->temp.count; i++)
+		ctx->sensors[i].attrs = HWMON_T_INPUT;
+	KUNIT_ASSERT_EQ(test, macsmc_hwmon_create_infos(hwmon), 0);
+	KUNIT_EXPECT_EQ(test, hwmon->temp.channel_info.config[2], HWMON_T_INPUT);
+	KUNIT_EXPECT_EQ(test, hwmon->temp.channel_info.config[3], HWMON_T_INPUT | HWMON_T_LABEL);
+	KUNIT_EXPECT_EQ(test, hwmon->temp.channel_info.config[4], 0);
+	kunit_activate_static_stub(test, apple_smc_read, die_test_read);
+
+	KUNIT_EXPECT_EQ(test, macsmc_hwmon_is_visible(hwmon, hwmon_temp,
+						      hwmon_temp_input, 3), 0444);
+	KUNIT_EXPECT_EQ(test, macsmc_hwmon_is_visible(hwmon, hwmon_temp,
+						      hwmon_temp_label, 3), 0444);
+	KUNIT_EXPECT_EQ(test, macsmc_hwmon_is_visible(hwmon, hwmon_temp,
+						      hwmon_temp_crit, 3), 0);
+	KUNIT_EXPECT_EQ(test, macsmc_hwmon_is_visible(hwmon, hwmon_temp,
+						      hwmon_temp_input, 4), 0);
+	KUNIT_ASSERT_EQ(test, macsmc_hwmon_read_label(hwmon->dev, hwmon_temp, hwmon_temp_label,
+						      2, &label), 0);
+	KUNIT_EXPECT_STREQ(test, label, "SoC die Tp01");
+	KUNIT_ASSERT_EQ(test, macsmc_hwmon_read_label(hwmon->dev, hwmon_temp, hwmon_temp_label,
+						      3, &label), 0);
+	KUNIT_EXPECT_STREQ(test, label, "CPU max");
+
+	/* A broken member invalidates even the first sample. No partial or stale max. */
+	die_test_opt_err = -ETIMEDOUT;
+	val = -1;
+	KUNIT_EXPECT_EQ(test, macsmc_hwmon_read(hwmon->dev, hwmon_temp, hwmon_temp_input,
+						3, &val), -ETIMEDOUT);
+	KUNIT_EXPECT_EQ(test, val, -1);
+	die_test_opt_err = 2;
+	KUNIT_EXPECT_EQ(test, macsmc_hwmon_read_group(hwmon->smc, &ctx->group, &val), -EIO);
+	die_test_opt_err = 0;
+	die_test_gpu = DIE_TEST_F151;
+	die_test_opt_val = DIE_TEST_F50;
+	KUNIT_ASSERT_EQ(test, macsmc_hwmon_read(hwmon->dev, hwmon_temp, hwmon_temp_input,
+						3, &val), 0);
+	KUNIT_EXPECT_EQ(test, val, 50000);
+	KUNIT_EXPECT_FALSE(test, ctx->sensors[0].die_seen);
+	die_test_opt_val = DIE_TEST_FNAN;
+	KUNIT_EXPECT_EQ(test, macsmc_hwmon_read_group(hwmon->smc, &ctx->group, &val), -ENODATA);
+	die_test_opt_val = DIE_TEST_FNEG127;
+	KUNIT_EXPECT_EQ(test, macsmc_hwmon_read_group(hwmon->smc, &ctx->group, &val), -ERANGE);
+	die_test_opt_val = DIE_TEST_F151;
+	KUNIT_EXPECT_EQ(test, macsmc_hwmon_read_group(hwmon->smc, &ctx->group, &val), -ERANGE);
+	ctx->sensors[0].has_no_data_below = true;
+	ctx->sensors[0].no_data_below = 10000;
+	die_test_opt_val = DIE_TEST_F4_607;
+	KUNIT_EXPECT_EQ(test, macsmc_hwmon_read_group(hwmon->smc, &ctx->group, &val), -ENODATA);
+	die_test_opt_val = DIE_TEST_F40;
+	KUNIT_ASSERT_EQ(test, macsmc_hwmon_read_group(hwmon->smc, &ctx->group, &val), 0);
+	KUNIT_EXPECT_EQ(test, val, 45500);
+}
+
 /* A GPU key below its no-data threshold is left out of the SoC die zone. */
 static void macsmc_hwmon_test_die_skips_no_data(struct kunit *test)
 {
@@ -271,6 +404,8 @@ static struct kunit_case macsmc_hwmon_test_cases[] = {
 	KUNIT_CASE(macsmc_hwmon_test_temp_label),
 	KUNIT_CASE(macsmc_hwmon_test_find_temp),
 #if IS_ENABLED(CONFIG_THERMAL) && IS_ENABLED(CONFIG_MFD_MACSMC_KUNIT_TEST)
+	KUNIT_CASE(macsmc_hwmon_test_group_members),
+	KUNIT_CASE(macsmc_hwmon_test_group_read),
 	KUNIT_CASE(macsmc_hwmon_test_die_skips_no_data),
 	KUNIT_CASE(macsmc_hwmon_test_die_never_valid_and_recovery),
 #endif

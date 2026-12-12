@@ -84,6 +84,7 @@ def main():
         'ave-sess.c': ('ave_sess_reply', 'ave_mctf_pool_crc', 'ave_mctf_pool_check', 'ave_mctf_pool_return', 'ave_sess_domain_unsafe', 'ave_sess_free_bufs', 'ave_sess_destroy', 'ave_sess_reap'),
         'ave-v4l2.c': ('ave_return_bufs', 'ave_buf_queue', 'ave_session_index',
                        'ave_session_count', 'ave_session_close', 'ave_session_attach',
+                       'ave_session_attach_cycled', 'ave_session_reopen', 'ave_v4l2_suspend',
                        'ave_session_free',
                        'ave_session_end', 'ave_stop_streaming',
                        'ave_reset_drain', 'ave_job_ready', 'ave_job_fail', 'ave_poll_work'),
@@ -92,6 +93,20 @@ def main():
         'ave-drv.c': ('ave_runtime_resume', 'ave_runtime_suspend', 'ave_suspend', 'ave_resume', 'ave_inject_wedge'),
     }
     code += '#define AVE_IRQ_RECHECK_MS 100\n#define AVE_WATCH_MS 25\n'
+    v4l2 = (src / 'ave-v4l2.c').read_text()
+    code += ''.join(re.findall(r'^#define AVE_RESTART_.*\n', v4l2, re.M))
+    if dual_engine:
+        apr = (src / '../prores/apple-prores.h').read_text()
+        desc = (src / '../prores/apple-prores-desc.c').read_text()
+        for name in ('APR_RING_GENERATION', 'APR_RING_PTR_MASK', 'APR_RING_OFFSET_MASK',
+                     'APR_ENCODE_DESC_BYTES'):
+            code += re.search(r'^#define ' + name + r'\s+[^\n]+', apr, re.M)[0] + '\n'
+        code += '#define min(x, y) min_t(u32, x, y)\n'
+        for name in ('apr_ring_pos', 'apr_ring_distance', 'apr_ring_passed',
+                     'apr_ring_tail_valid', 'apr_ring_write'):
+            code += function(desc, name)
+        code += '#undef min\n'
+        code += function((src / '../prores/apple-prores-drv.c').read_text(), 'apr_resume')
     fw = (src / 'ave-fw.c').read_text()
     # The pinned quarantine control predates the dual-engine DART helpers.
     if not dual_engine:

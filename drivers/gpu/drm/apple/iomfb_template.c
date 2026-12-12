@@ -399,12 +399,11 @@ static void dcp_edr_prepare_v27(struct apple_dcp *dcp, struct dcp_swap_v27 *swap
 {
 	u32 cur = dcp->edr_hm ?: DCP_EDR_UNITY, target = DCP_EDR_UNITY, cap, next;
 	u32 prev_sdr = dcp->edr_sdr;
-	bool restart = dcp->edr_restart;
+	bool restart = READ_ONCE(dcp->edr_restart);
 	ktime_t now = ktime_get();
 	s64 us;
 	u64 bri;
 
-	dcp->edr_restart = false;
 	WRITE_ONCE(dcp->edr_ramping, false);
 	if ((!dcp->output_edr && !dcp->edr_hm) || !sdr)
 		return;
@@ -3949,6 +3948,17 @@ static void dcp_swapped(struct apple_dcp *dcp, void *data, void *cookie)
 		}
 		return;
 	}
+#if DCP_FW_H17(DCP_FW_VER) && DCP_FW_VER >= DCP_FW_VERSION(27, 0, 0)
+	/* Only a lit swap accepted with an EDR scale has restarted the ramp. */
+	if (READ_ONCE(dcp->edr_restart) &&
+	    dcp->hw.iomfb_method_profile != DCP_IOMFB_METHODS_H17G) {
+		const struct dcp_swap_v27 *swap = dcp->v27_a407 ?
+			&dcp->present_v27_a407.swap : &dcp->present_v27.swap;
+
+		if (swap->bl_flags[2])
+			WRITE_ONCE(dcp->edr_restart, false);
+	}
+#endif
 	/* A rejected swap above keeps the previous frame's notch geometry. */
 	dcp_notch_scanned_out(dcp, READ_ONCE(dcp->notch_swap_y));
 	if (dcp_is_ext26(dcp) && dcp->ext26_early_complete && dcp->ext26_early_id == swap_id) {

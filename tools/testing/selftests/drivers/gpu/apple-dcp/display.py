@@ -1800,3 +1800,145 @@ int main(void)
     return 0;
 }
 """
+
+
+def edr_blank_restart(root):
+    """Use the real v27 swap submission and acceptance callbacks with a fake clock."""
+    apple = root / 'drivers/gpu/drm/apple'
+    template = (apple / 'iomfb_template.c').read_text()
+    edr = (apple / 'dcp-edr.h').read_text()
+    edr = '\n'.join(line for line in edr.splitlines() if not line.startswith('#include'))
+    edr = edr.replace('static inline ', 'static inline __attribute__((unused)) ')
+    return r'''
+#include <assert.h>
+#include <errno.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <string.h>
+typedef uint32_t u32;
+typedef uint64_t u64;
+typedef int64_t s64, ktime_t;
+#define U32_MAX UINT32_MAX
+#define GENMASK_ULL(h,l) ((1ULL << ((h)+1)) - 1)
+#define min(a,b) ((a)<(b)?(a):(b))
+#define min_t(t,a,b) min((t)(a),(t)(b))
+#define clamp(x,l,h) ((x)<(l)?(l):min(x,h))
+#define clamp_t(t,x,l,h) clamp((t)(x),(t)(l),(t)(h))
+#define div_u64(a,b) ((a)/(b))
+#define div64_u64(a,b) ((a)/(b))
+#define mul_u64_u64_shr(a,b,s) ((u64)(((__uint128_t)(a)*(b))>>(s)))
+#define DCP_FW_H17(v) 1
+#define DCP_FW_VERSION(a,b,c) a
+#define DCP_FW_DESKTOP_26(v) 0
+#define DCP_FW_VER 27
+#define DCP_FW_NAME(x) x
+#define DCP_FW_SWAP(d) ((d)->request)
+#define DCP_IOMFB_METHODS_H17G 3
+#define dcp_has_panel(d) true
+#define dcp_is_ext26(d) 0
+#define READ_ONCE(x) (x)
+#define WRITE_ONCE(x,y) ((x)=(y))
+#define ktime_get() fake_time
+#define ktime_us_delta(a,b) ((a)-(b))
+#define mod_delayed_work(...) (++ticks)
+#define iomfb_present_has_surface_h17p(r) ((r)->surface)
+#define iomfb_apply_backlight_h17p(...) true
+#define iomfb_serialize_present_h17p(...)
+#define iomfb_serialize_present_v27(w,r) memset(w,0,sizeof(*(w)))
+#define iomfb_serialize_present_v27_a407(w,r) memset(w,0,sizeof(*(w)))
+#define get_unaligned_le64(p) 0
+#define dcp_external_stamp_submit(...)
+#define dcp_present_submit(d,id,ok) ((void)(id),0)
+#define dcp_present_rejected(d)
+#define dcp_present_retires(d) false
+#define dcp_present_failed(d)
+#define dcp_unarm_retained_framebuffers(...)
+#define dcp_drm_crtc_vblank(...)
+#define dev_err(...)
+#define dcp_notch_scanned_out(...)
+#define dcp_swap_complete_id(...)
+#define dcp_swap_time() fake_time
+#define dcp_swap_watchdog_arm(d)
+#define dcp_push(d,o,m,n,r,p,cb,c) do { payload=(void *)(p); size=(n); } while(0)
+struct dcp_swap_v27 {
+    u64 brightness_nits, edr_scale, edr_headroom, bl_limit;
+    unsigned char bl_flags[6], brightness_update;
+};
+struct dcp_swap_submit_req_v27 { struct dcp_swap_v27 swap; };
+struct dcp_swap_submit_req_v27_a407 { struct dcp_swap_v27 swap; u32 extra; };
+struct dcp_swap_submit_req_h17p { bool surface; struct { u32 swap_id; } swap; };
+struct dcp_swap_submit_resp { u32 ret; };
+struct apple_dcp {
+    struct { int iomfb_method_profile; } hw;
+    struct { u32 peak_nits, edr_ceiling; } panel;
+    struct { unsigned char swap[1024]; } present_h17p;
+    struct dcp_swap_submit_req_v27_a407 present_v27_a407;
+    struct dcp_swap_submit_req_v27 present_v27;
+    struct dcp_swap_submit_req_h17p request;
+    u32 edr_sdr, edr_hm, edr_present_sdr, ext26_early_id;
+    bool output_edr, edr_sent, edr_restart, edr_ramping, v27_blm_edr, v27_a407, ext26_early_complete;
+    ktime_t edr_step, swap_start, swap_submit_timestamp, ext26_rx_ns, ext26_early_ns;
+};
+typedef void (*dcp_callback_t)(struct apple_dcp *, void *, void *);
+static ktime_t fake_time;
+static unsigned ticks, size;
+static struct dcp_swap_v27 *payload;
+''' + edr + '\n' + '\n'.join(block(template, marker) for marker in (
+        'static void dcp_edr_prepare_v27(', 'static void dcp_swap_submit(',
+        'static void dcp_swapped(')) + r'''
+static void submit(struct apple_dcp *d, u32 nits, bool surface, u32 status)
+{
+    struct dcp_swap_submit_resp response = {.ret = status};
+    d->edr_present_sdr = nits;
+    d->request.surface = surface;
+    dcp_swap_submit(d, false, &d->request, dcp_swapped, NULL);
+    assert(size == (d->v27_a407 ? sizeof(d->present_v27_a407) : sizeof(d->present_v27)));
+    dcp_swapped(d, &response, NULL);
+}
+int main(void)
+{
+    for (int layout = 0; layout < 2; layout++) {
+        struct apple_dcp d = {.v27_a407 = layout, .panel = {1600, 8000},
+            .output_edr = true, .edr_hm = 7000, .edr_sdr = 200, .edr_restart = true};
+        fake_time = 100000;
+        ticks = 0;
+        submit(&d, 200, false, 0);
+        assert(d.edr_restart && !ticks);
+        submit(&d, 0, true, 0);
+        assert(d.edr_restart && !d.edr_ramping && !ticks && d.edr_hm == 7000);
+        submit(&d, 200, true, 1);
+        assert(d.edr_restart);
+        fake_time += 100000;
+        submit(&d, 200, true, 0);
+        assert(!d.edr_restart && d.edr_ramping && d.edr_hm == 1066);
+        assert(payload->edr_scale == dcp_binary64_ratio(1000, 1066));
+        assert(payload->edr_headroom == dcp_binary64_ratio(1066, 1000));
+        u32 times[] = {0, 8333, 41667, 50000, 100000};
+        for (unsigned i = 0; i < 5; i++) {
+            u32 prev = d.edr_hm;
+            fake_time += times[i];
+            submit(&d, 200, true, 0);
+            assert(d.edr_hm > prev && d.edr_hm <= prev * 1067 / 1000 + 1);
+        }
+        u32 prev = d.edr_hm;
+        submit(&d, 100, true, 0);
+        assert(d.edr_hm == 2 * prev);
+        d.output_edr = false;
+        for (unsigned i = 0; i < 64 && d.edr_hm; i++) {
+            fake_time += 50000;
+            submit(&d, 100, true, 0);
+        }
+        assert(!d.edr_hm && !d.edr_ramping && !d.edr_sent && payload->bl_flags[4]);
+        assert(payload->edr_headroom == dcp_binary64_ratio(1, 1));
+        submit(&d, 100, true, 0);
+        assert(!payload->bl_flags[4]);
+        for (u32 n = 307; n <= 308; n++) {
+            d.edr_hm = 1000;
+            d.edr_sent = true;
+            submit(&d, n, true, 0);
+            assert(payload->bl_flags[1] == (n == 308));
+        }
+    }
+    return 0;
+}
+'''

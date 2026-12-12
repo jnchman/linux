@@ -6916,7 +6916,7 @@ static void _dcp_poweroff(struct apple_dcp *dcp, bool pipe_unplugged)
 		if (!pipe_unplugged || !iomfb_end_unplugged_session_h17p(dcp))
 			iomfb_poweroff_v27(dcp);
 		if (dcp->edr_hm)
-			dcp->edr_restart = true;
+			WRITE_ONCE(dcp->edr_restart, true);
 		WRITE_ONCE(dcp->edr_ramping, false);
 		cancel_delayed_work(&dcp->iomfb.edr_tick);
 		break;

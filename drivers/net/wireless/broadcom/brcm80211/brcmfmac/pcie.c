@@ -3611,6 +3611,9 @@ static void brcmf_pcie_unblock_reset(struct brcmf_bus *bus,
 	/* A replacement binding has no cleanup pending from this transaction. */
 	if (!devinfo->sleep_reset_blocked)
 		return;
+	/* Reset starts with a BAR write, unsafe after a failed resume. */
+	if (READ_ONCE(devinfo->d3_suspended))
+		return;
 	devinfo->sleep_reset_blocked = false;
 	brcmf_bus_allow_reset_work(bus);
 	/* The sleep dropped the reset of a firmware that died during it. */
@@ -4054,6 +4057,14 @@ static int brcmf_pcie_pm_prepare(struct device *dev)
 		return 0;
 
 	devinfo = bus->bus_priv.pcie->devinfo;
+	/*
+	 * A failed resume can leave the IRQ fence up on a binding whose
+	 * setup completed. Even if the link returns, only a fresh binding
+	 * can establish valid rings. Do not touch the BARs on another sleep.
+	 */
+	if (READ_ONCE(devinfo->d3_suspended))
+		return -ENODEV;
+
 	/*
 	 * A dark wake re-enters suspend immediately after brcmf_pcie_pm_leave_D3()
 	 * kicked off an asynchronous firmware load (~1.2 s). Wait for setup here

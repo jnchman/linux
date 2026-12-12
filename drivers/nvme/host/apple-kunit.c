@@ -967,7 +967,207 @@ static void apple_nvme_test_late_cqe_empty_and_relock_race(struct kunit *test)
 	WRITE_ONCE(anv->quarantined, true);
 }
 
+struct apple_nvme_test_sleep {
+	int idle;
+	int reinit;
+	int sart;
+	int mailbox;
+	bool reset_failed;
+	bool queues_failed;
+	unsigned int saves;
+	unsigned int idles;
+	unsigned int reinits;
+	unsigned int restores;
+	unsigned int mailboxes;
+	unsigned int resets;
+};
+
+static void apple_nvme_test_save(struct apple_sart *sart)
+{
+	struct apple_nvme_test_sleep *s = (void *)sart;
+
+	s->saves++;
+}
+
+static int apple_nvme_test_idle(struct apple_rtkit *rtk)
+{
+	struct apple_nvme_test_sleep *s = (void *)rtk;
+
+	s->idles++;
+	return s->saves == s->idles ? s->idle : -EINVAL;
+}
+
+static int apple_nvme_test_reinit(struct apple_rtkit *rtk)
+{
+	struct apple_nvme_test_sleep *s = (void *)rtk;
+
+	s->reinits++;
+	return s->reinit;
+}
+
+static int apple_nvme_test_restore(struct apple_nvme *anv)
+{
+	struct apple_nvme_test_sleep *s = (void *)anv->sart;
+
+	s->restores++;
+	return s->sart;
+}
+
+static int apple_nvme_test_mailbox(struct apple_rtkit *rtk)
+{
+	struct apple_nvme_test_sleep *s = (void *)rtk;
+
+	s->mailboxes++;
+	return s->mailbox;
+}
+
+static const struct apple_nvme_sleep_ops apple_nvme_test_sleep_ops = {
+	.save = apple_nvme_test_save,
+	.idle = apple_nvme_test_idle,
+	.reinit = apple_nvme_test_reinit,
+	.restore = apple_nvme_test_restore,
+	.mailbox = apple_nvme_test_mailbox,
+};
+
+/* The real NVMe reset queue runs the retained handshake against fake suppliers. */
+static void apple_nvme_test_reset_work(struct work_struct *work)
+{
+	struct apple_nvme *anv = container_of(work, struct apple_nvme, ctrl.reset_work);
+	struct apple_nvme_test_sleep *s = (void *)anv->rtk;
+
+	s->resets++;
+	if (!anv->fw_sleep_restart || s->reset_failed)
+		return;
+	apple_nvme_reset_fenced(anv);
+	if (apple_nvme_test_sleep_ops.reinit(anv->rtk) ||
+	    apple_nvme_restore_sleep(anv, &apple_nvme_test_sleep_ops))
+		return;
+	if (!s->queues_failed) {
+		apple_nvme_init_queue(&anv->ioq);
+		apple_nvme_enable_queue(&anv->adminq);
+	}
+	WRITE_ONCE(anv->ctrl.state, NVME_CTRL_LIVE);
+	apple_nvme_finish_sleep_restart(anv);
+}
+
+static void apple_nvme_test_sleep_init(struct kunit *test, struct apple_nvme *anv,
+				       struct apple_nvme_test_sleep *s)
+{
+	void *regs = kunit_kzalloc(test, APPLE_ANS_SART_POWER + sizeof(u32), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, regs);
+	anv->dev = kunit_device_register(test, "apple-nvme-sleep");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, anv->dev);
+	anv->mmio_nvme = (__force void __iomem *)regs;
+	anv->mmio_coproc = anv->mmio_nvme;
+	anv->rtk = (void *)s;
+	anv->sart = (void *)s;
+	writel(0x1234, anv->mmio_nvme + APPLE_ANS_SART_POWER);
+	writel(APPLE_ANS_COPROC_CPU_CONTROL_RUN,
+	       anv->mmio_coproc + APPLE_ANS_COPROC_CPU_CONTROL);
+	spin_lock_init(&anv->ctrl.lock);
+	init_waitqueue_head(&anv->ctrl.state_wq);
+	INIT_WORK(&anv->ctrl.reset_work, apple_nvme_test_reset_work);
+	anv->ctrl.state = NVME_CTRL_LIVE;
+}
+
+static void apple_nvme_test_sleep_refusal(struct kunit *test)
+{
+	struct apple_nvme_test_ctx *ctx = apple_nvme_test_ctx(test, &apple_nvme_t8103_hw);
+	struct apple_nvme *anv = ctx->anv;
+	struct apple_nvme_test_sleep s = { .idle = -ETIME };
+	int ret;
+
+	apple_nvme_test_sleep_init(test, anv, &s);
+	/* No resume follows. A scheduled reset alone cannot prove recovery. */
+	anv->ctrl.state = NVME_CTRL_DELETING;
+	ret = apple_nvme_idle_for_sleep(anv, &apple_nvme_test_sleep_ops);
+	KUNIT_EXPECT_EQ(test, ret, -EBUSY);
+	KUNIT_EXPECT_EQ(test, s.resets, 0U);
+	KUNIT_EXPECT_EQ(test, s.reinits, 0U);
+	KUNIT_EXPECT_FALSE(test, anv->fw_sleep_idled);
+	KUNIT_EXPECT_TRUE(test, anv->fw_sleep_restart);
+	KUNIT_EXPECT_EQ(test, anv->sart_power, 0x1234U);
+
+	anv->ctrl.state = NVME_CTRL_LIVE;
+	s.reset_failed = true;
+	KUNIT_EXPECT_EQ(test, apple_nvme_refused_sleep(anv, -ETIME), -ENETRESET);
+	KUNIT_EXPECT_EQ(test, s.resets, 1U);
+	KUNIT_EXPECT_EQ(test, s.restores, 0U);
+
+	s.reset_failed = false;
+	s.reinit = -EIO;
+	for (int i = 0; i < 4; i++) {
+		anv->ctrl.state = NVME_CTRL_LIVE;
+		KUNIT_EXPECT_EQ(test, apple_nvme_refused_sleep(anv, -ETIME), -ENETRESET);
+		KUNIT_EXPECT_TRUE(test, anv->fw_sleep_restart);
+		KUNIT_EXPECT_EQ(test, anv->sart_power, 0x1234U);
+		KUNIT_EXPECT_EQ(test, s.saves, 1U);
+		KUNIT_EXPECT_EQ(test, s.restores, (unsigned int)i);
+		KUNIT_EXPECT_EQ(test, s.mailboxes, i > 1 ? i - 1 : 0);
+		KUNIT_EXPECT_FALSE(test, apple_nvme_queue_enabled(&anv->ioq));
+		s.reinit = 0;
+		s.sart = i == 0 ? -EIO : 0;
+		s.mailbox = i == 1 ? -ETIME : 0;
+		s.queues_failed = i == 2;
+	}
+
+	/* Recovery succeeds, but the original idle error still vetoes sleep. */
+	anv->ctrl.state = NVME_CTRL_LIVE;
+	KUNIT_EXPECT_EQ(test, apple_nvme_refused_sleep(anv, -ETIME), -ETIME);
+	KUNIT_EXPECT_TRUE(test, apple_nvme_queue_enabled(&anv->ioq));
+	KUNIT_EXPECT_FALSE(test, anv->fw_sleep_restart);
+	KUNIT_EXPECT_EQ(test, s.saves, 1U);
+}
+
+static void apple_nvme_test_sleep_late_cqe(struct kunit *test)
+{
+	struct apple_nvme_test_ctx *ctx = apple_nvme_test_ctx(test, &apple_nvme_t8103_hw);
+	struct apple_nvme_test_sleep s = { .reinit = -EIO };
+	struct apple_nvme *anv = ctx->anv;
+	struct request *req;
+	unsigned long tag;
+
+	apple_nvme_test_sleep_init(test, anv, &s);
+	req = apple_nvme_test_start(test, ctx);
+	tag = BIT(req->tag);
+	apple_nvme_test_set_reg(anv, APPLE_NVMMU_TCB_STAT, 1);
+	apple_nvme_test_post(&anv->ioq, req);
+	apple_nvme_reap_and_cancel(anv, false);
+	KUNIT_ASSERT_TRUE(test, apple_nvme_test_stale(req));
+
+	s.reset_failed = true;
+	KUNIT_EXPECT_EQ(test, apple_nvme_idle_for_sleep(anv, &apple_nvme_test_sleep_ops),
+			-ENETRESET);
+	KUNIT_EXPECT_EQ(test, s.reinits, 1U);
+	apple_nvme_test_set_reg(anv, APPLE_NVMMU_TCB_STAT, 0);
+	apple_nvme_test_post(&anv->ioq, req);
+	apple_nvme_handle_cq(&anv->ioq, true);
+	KUNIT_EXPECT_EQ(test, ctx->ended, 0UL);
+	KUNIT_EXPECT_TRUE(test, apple_nvme_has_stale(anv));
+
+	s.reset_failed = false;
+	s.reinit = 0;
+	anv->ctrl.state = NVME_CTRL_LIVE;
+	KUNIT_EXPECT_EQ(test, apple_nvme_refused_sleep(anv, -EIO), -EIO);
+	KUNIT_EXPECT_EQ(test, ctx->ended, tag);
+	KUNIT_EXPECT_FALSE(test, apple_nvme_has_stale(anv));
+	KUNIT_EXPECT_FALSE(test, apple_nvme_cqe_pending(&anv->ioq));
+
+	/* An immediate second attempt idles cleanly and awaits normal resume. */
+	apple_nvme_disable_queue(&anv->ioq);
+	apple_nvme_disable_queue(&anv->adminq);
+	KUNIT_EXPECT_EQ(test, apple_nvme_idle_for_sleep(anv, &apple_nvme_test_sleep_ops), 0);
+	KUNIT_EXPECT_TRUE(test, anv->fw_sleep_idled);
+	KUNIT_EXPECT_FALSE(test, anv->fw_sleep_restart);
+	KUNIT_EXPECT_EQ(test, s.saves, 2U);
+	KUNIT_EXPECT_EQ(test, s.resets, 2U);
+	KUNIT_EXPECT_EQ(test, readl(anv->mmio_coproc + APPLE_ANS_COPROC_CPU_CONTROL), 0U);
+}
+
 static struct kunit_case apple_nvme_test_cases[] = {
+	KUNIT_CASE(apple_nvme_test_sleep_refusal),
+	KUNIT_CASE(apple_nvme_test_sleep_late_cqe),
 	KUNIT_CASE(apple_nvme_test_inval_status),
 	KUNIT_CASE(apple_nvme_test_inval_fault_injection),
 	KUNIT_CASE(apple_nvme_test_stale_held_until_stop),

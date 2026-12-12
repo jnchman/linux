@@ -2481,6 +2481,56 @@ static void apple_nvme_stop_crashed_session(struct apple_nvme *anv)
 
 static bool apple_nvme_sleep_wait_on(struct apple_nvme *anv);
 
+struct apple_nvme_sleep_ops {
+	void (*save)(struct apple_sart *sart);
+	int (*idle)(struct apple_rtkit *rtk);
+	int (*reinit)(struct apple_rtkit *rtk);
+	int (*restore)(struct apple_nvme *anv);
+	int (*mailbox)(struct apple_rtkit *rtk);
+};
+
+static int apple_nvme_restore_sart(struct apple_nvme *anv)
+{
+	void __iomem *power = anv->mmio_nvme + APPLE_ANS_SART_POWER;
+
+	if (readl(power) != anv->sart_power) {
+		writel(anv->sart_power, power);
+		if (readl(power) != anv->sart_power)
+			return -EIO;
+	}
+	/* Keep the snapshot replayable if the mailbox or boot fails. */
+	if (anv->sart)
+		apple_sart_restore(anv->sart);
+	return 0;
+}
+
+static const struct apple_nvme_sleep_ops apple_nvme_sleep_ops = {
+	.save = apple_sart_save_now,
+	.idle = apple_rtkit_idle,
+	.reinit = apple_rtkit_reinit_retaining_buffers,
+	.restore = apple_nvme_restore_sart,
+	.mailbox = apple_rtkit_mbox_restore,
+};
+
+static int apple_nvme_restore_sleep(struct apple_nvme *anv,
+				    const struct apple_nvme_sleep_ops *ops)
+{
+	int ret = ops->restore(anv);
+
+	if (ret)
+		return ret;
+	return ops->mailbox(anv->rtk);
+}
+
+/* A failed queue rebuild must not consume the retained session. */
+static void apple_nvme_finish_sleep_restart(struct apple_nvme *anv)
+{
+	if (nvme_ctrl_state(&anv->ctrl) == NVME_CTRL_LIVE &&
+	    apple_nvme_queue_enabled(&anv->adminq) &&
+	    apple_nvme_queue_enabled(&anv->ioq))
+		WRITE_ONCE(anv->fw_sleep_restart, false);
+}
+
 static void apple_nvme_reset_work_impl(struct work_struct *work)
 {
 	unsigned int nr_io_queues = 1;
@@ -2491,7 +2541,7 @@ static void apple_nvme_reset_work_impl(struct work_struct *work)
 		container_of(work, struct apple_nvme, ctrl.reset_work);
 	enum nvme_ctrl_state state = nvme_ctrl_state(&anv->ctrl);
 	bool inherited = !anv->owns_rtkit;
-	bool fw_sleep;
+	bool fw_sleep = false;
 	bool warm_restarted = false;
 
 	if (anv->hw->needs_ioq_registers) {
@@ -2639,7 +2689,6 @@ static void apple_nvme_reset_work_impl(struct work_struct *work)
 		}
 
 		fw_sleep = READ_ONCE(anv->fw_sleep_restart);
-		WRITE_ONCE(anv->fw_sleep_restart, false);
 
 		/*
 		 * A refused warm sleep idled ANS but kept its session. ANS comes back
@@ -2661,7 +2710,7 @@ static void apple_nvme_reset_work_impl(struct work_struct *work)
 		 * buffers it had: it logs to its syslog buffer without asking again.
 		 */
 		if (fw_sleep)
-			ret = apple_rtkit_reinit_retaining_buffers(anv->rtk);
+			ret = apple_nvme_sleep_ops.reinit(anv->rtk);
 		else
 			ret = apple_rtkit_reinit(anv->rtk);
 		if (ret)
@@ -2678,12 +2727,7 @@ static void apple_nvme_reset_work_impl(struct work_struct *work)
 		 * entries before starting ANS (no-op on cold boot when replay_valid is false).
 		 */
 		if (fw_sleep) {
-			if (readl(anv->mmio_nvme + APPLE_ANS_SART_POWER) != anv->sart_power)
-				writel(anv->sart_power, anv->mmio_nvme + APPLE_ANS_SART_POWER);
-			/* Only after a sleep that didn't happen: the wake wrote them already. */
-			if (anv->sart)
-				apple_sart_restore_early(anv->sart);
-			ret = apple_rtkit_mbox_restore(anv->rtk);
+			ret = apple_nvme_restore_sleep(anv, &apple_nvme_sleep_ops);
 			if (ret)
 				goto out;
 		} else if (anv->sart) {
@@ -2953,6 +2997,9 @@ rtkit_ready:
 		ret = -ENODEV;
 		goto out_remove_sq;
 	}
+
+	if (fw_sleep)
+		apple_nvme_finish_sleep_restart(anv);
 
 	/* M5 remains REBUILDING even if nvme_start_ctrl unquiesces. The
 	 * bounded PM owner, not this worker, releases admission and retention.
@@ -4129,6 +4176,49 @@ static int apple_nvme_sleep_send_shn(struct apple_nvme *anv)
 	return ret;
 }
 
+/* No resume follows a local refusal. Check both scheduling and recovery. */
+static int apple_nvme_refused_sleep(struct apple_nvme *anv, int error)
+{
+	int ret;
+
+	anv->fw_sleep_idled = false;
+	WRITE_ONCE(anv->fw_sleep_restart, true);
+	ret = nvme_reset_ctrl(&anv->ctrl);
+	if (!ret) {
+		flush_work(&anv->ctrl.reset_work);
+		if (nvme_ctrl_state(&anv->ctrl) != NVME_CTRL_LIVE ||
+		    READ_ONCE(anv->fw_sleep_restart) ||
+		    !apple_nvme_queue_enabled(&anv->adminq) ||
+		    !apple_nvme_queue_enabled(&anv->ioq))
+			ret = -ENETRESET;
+	}
+	if (ret)
+		dev_err(anv->dev, "ANS sleep refused (%d), reset failed: %d\n", error, ret);
+	return ret ?: error;
+}
+
+/*
+ * IDLE gates the SART. Preserve its power word, entries and RTKit buffers
+ * before asking ANS to idle. It can reuse those buffers without asking.
+ */
+static int apple_nvme_idle_for_sleep(struct apple_nvme *anv,
+				     const struct apple_nvme_sleep_ops *ops)
+{
+	int ret;
+
+	anv->sart_power = readl(anv->mmio_nvme + APPLE_ANS_SART_POWER);
+	if (anv->sart)
+		ops->save(anv->sart);
+	anv->fw_sleep_idled = true;
+	ret = ops->idle(anv->rtk);
+	if (!ret)
+		ret = ops->reinit(anv->rtk);
+	writel(0, anv->mmio_coproc + APPLE_ANS_COPROC_CPU_CONTROL);
+	if (ret)
+		return apple_nvme_refused_sleep(anv, ret);
+	return 0;
+}
+
 static int apple_nvme_suspend(struct device *dev)
 {
 	struct apple_nvme *anv = dev_get_drvdata(dev);
@@ -4236,37 +4326,11 @@ static int apple_nvme_suspend(struct device *dev)
 		}
 		if (!anv->hw->warm_sleep &&
 		    pm_suspend_target_state == PM_SUSPEND_MEM &&
-		    pm_suspend_via_firmware()) {
-			/*
-			 * A firmware sleep takes ANS's power. ANS is put in IDLE, both
-			 * the AP's state and its own, as for a sleep it is woken from:
-			 * after its power-on it then brings its flash links back itself.
-			 * In IDLE it gates its SART, so the SART's entries and the word
-			 * that gates it are read before that.
-			 *
-			 * An idled ANS keeps its state, and after the wake it goes on
-			 * writing to the buffers it was given without asking for them
-			 * again. They stay allocated and in the SART: only the session's
-			 * handshake state is reset.
-			 */
-			anv->sart_power = readl(anv->mmio_nvme + APPLE_ANS_SART_POWER);
-			if (anv->sart)
-				apple_sart_save_now(anv->sart);
-			anv->fw_sleep_idled = true;
-			ret = apple_rtkit_idle(anv->rtk);
-			if (!ret)
-				ret = apple_rtkit_reinit_retaining_buffers(anv->rtk);
-		} else {
-			ret = apple_nvme_rtkit_shutdown(anv);
-		}
+		    pm_suspend_via_firmware())
+			return apple_nvme_idle_for_sleep(anv, &apple_nvme_sleep_ops);
 
+		ret = apple_nvme_rtkit_shutdown(anv);
 		writel(0, anv->mmio_coproc + APPLE_ANS_COPROC_CPU_CONTROL);
-		/* Refused here, so no resume follows: ANS starts again now, from its reset. */
-		if (ret && anv->fw_sleep_idled) {
-			anv->fw_sleep_idled = false;
-			WRITE_ONCE(anv->fw_sleep_restart, true);
-			nvme_reset_ctrl(&anv->ctrl);
-		}
 	}
 
 	return ret;

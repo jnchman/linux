@@ -11,9 +11,16 @@ maintainers:
 
 description:
   The T6031 GPU exposes seven block interrupts in addition to the
-  coprocessor mailbox. The boot loader fills the operating points,
-  firmware versions and four reserved memory regions before enabling
-  the GPU. The fourth region holds second-level page tables.
+  coprocessor mailbox. The disabled source node reserves four slots
+  for the GPU MMU and its handoff structure. Older boot loaders can
+  enable a 14.8.3 GPU with just these slots if they cannot publish
+  the firmware segments. This fallback lacks the regions needed to
+  run the preloaded firmware in place.
+
+  A complete handoff adds the firmware text and data reservations.
+  Firmware 27.2 shares the L2 table and describes a third, read-only
+  segment within the data reservation. A leading pagetables-l2 entry,
+  when present, must reference the same reservation as shared-l2.
 
 properties:
   compatible:
@@ -43,18 +50,16 @@ properties:
     maxItems: 1
 
   memory-region:
-    items:
-      - description: GPU MMU translation table bases
-      - description: GPU MMU page tables
-      - description: Shared handoff structure for VM coordination
-      - description: Second-level page tables
+    minItems: 4
+    maxItems: 7
+    description:
+      Translation table bases, page tables, VM handoff structure and
+      second-level page tables, with optional firmware text and data
+      and a possible leading alias for the second-level page tables.
 
   memory-region-names:
-    items:
-      - const: ttbs
-      - const: pagetables
-      - const: handoff
-      - const: pagetables-l2
+    minItems: 4
+    maxItems: 7
 
   operating-points-v2: true
 
@@ -84,6 +89,123 @@ properties:
     maxItems: 3
     description: Firmware compatibility version supplied by the boot loader.
 
+  apple,m3-handoff-version:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    const: 1
+    description: Two-segment firmware handoff format.
+
+  apple,g16-handoff-version:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    const: 2
+    description: Three-segment firmware handoff format with shared L2.
+
+  apple,firmware-segment-vas:
+    $ref: /schemas/types.yaml#/definitions/uint64-array
+    minItems: 2
+    maxItems: 3
+    description: GPU virtual addresses of text, data and optional shared read-only data.
+
+  apple,firmware-segment-flags:
+    $ref: /schemas/types.yaml#/definitions/uint32-array
+    minItems: 2
+    maxItems: 3
+    description: Firmware mapping flags in the same order as the segment addresses.
+
+  apple,coredump-copy-buffer:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    minimum: 1
+    description: Size in bytes of the firmware crash dump copy buffer.
+
+  apple,fast-die0-sensor-mask:
+    $ref: /schemas/types.yaml#/definitions/uint64
+    description: Sensors used by the fast die temperature controller.
+
+  apple,min-sram-microvolt:
+    maxItems: 1
+    description: Lowest GPU SRAM voltage across active performance states.
+
+  apple,csafr-min-sram-microvolt:
+    maxItems: 1
+    description: SRAM voltage floor for the CS and AFR domains.
+
+  apple,avg-power-filter-tc-ms:
+    maxItems: 1
+    description: Average power filter time constant.
+
+  apple,ppm-filter-time-constant-ms:
+    maxItems: 1
+    description: Power management filter time constant.
+
+  apple,idleoff-standby-timer:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    description: Standby timer for idle power-off.
+
+  apple,power-sample-period:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    description: Power sampling interval in firmware units.
+
+patternProperties:
+  "^apple,(core|sram)-leak-coef$":
+    $ref: /schemas/types.yaml#/definitions/uint32-array
+    minItems: 4
+    maxItems: 4
+    description: One binary32 leakage coefficient per GPU cluster.
+
+  "^apple,(cs|afr)-leak-coef$":
+    $ref: /schemas/types.yaml#/definitions/uint32-array
+    maxItems: 1
+    description: Binary32 leakage coefficient for the CS or AFR domain.
+
+  "^(aurora|asahi),t6031-gpu-standin$":
+    $ref: /schemas/types.yaml#/definitions/string-array
+    description: Properties for which the boot loader supplied estimated values.
+    items:
+      - const: apple,core-leak-coef
+      - const: apple,sram-leak-coef
+      - const: apple,cs-leak-coef
+      - const: apple,afr-leak-coef
+      - const: opp-microwatt
+
+  "^apple,avg-power-(ki-only|kp|min-duty-cycle|target-filter-tc)$":
+    $ref: /schemas/types.yaml#/definitions/uint32
+    description: Average power controller tuning parameters.
+
+  "^apple,fast-die0-(integral|proportional)-gain$":
+    $ref: /schemas/types.yaml#/definitions/uint32
+    description: Fast die temperature controller gains.
+
+  "^apple,perf-(base-pstate|boost-ce-step|boost-min-util|tgt-utilization)$":
+    $ref: /schemas/types.yaml#/definitions/uint32
+    description: Performance state, boost and utilization targets.
+
+  "^apple,perf-filter-(drop-threshold|time-constant2?)$":
+    $ref: /schemas/types.yaml#/definitions/uint32
+    description: Performance filter thresholds and time constants.
+
+  "^apple,perf-((integral|proportional)-gain2?|integral-min-clamp)$":
+    $ref: /schemas/types.yaml#/definitions/uint32
+    description: Performance controller gains and integral lower bound.
+
+  "^apple,ppm-k[pi]$":
+    $ref: /schemas/types.yaml#/definitions/uint32
+    description: Power management controller gains.
+
+  "^apple,pwr-(filter-time-constant|integral-gain|integral-min-clamp|proportional-gain)$":
+    $ref: /schemas/types.yaml#/definitions/uint32
+    description: Power controller filter, gains and integral lower bound.
+
+  "^apple,pwr-(min-duty-cycle|sample-period-aic-clks)$":
+    $ref: /schemas/types.yaml#/definitions/uint32
+    description: Minimum duty cycle and sampling interval in interrupt controller clocks.
+
+  "^apple,se-(engagement-criteria|inactive-threshold|reset-criteria|target)$":
+    $ref: /schemas/types.yaml#/definitions/uint32
+    description: SE controller thresholds and target.
+
+  "^apple,se-(filter-time-constant|ki|kp)(-1)?$":
+    $ref: /schemas/types.yaml#/definitions/uint32
+    description: SE filter time constants and controller gains.
+
 required:
   - compatible
   - reg
@@ -97,6 +219,125 @@ required:
   - apple,cs-opp
   - apple,afr-opp
   - apple,firmware-abi
+  - apple,firmware-version
+  - apple,firmware-compat
+
+if:
+  required:
+    - apple,g16-handoff-version
+then:
+  properties:
+    apple,m3-handoff-version: false
+    apple,firmware-compat:
+      items:
+        - const: 27
+        - const: 2
+        - const: 0
+    apple,firmware-version:
+      items:
+        - const: 27
+        - const: 2
+        - const: 0
+    apple,firmware-segment-vas:
+      minItems: 3
+    apple,firmware-segment-flags:
+      items:
+        - const: 1
+        - const: 0x10
+        - const: 0
+  required:
+    - apple,firmware-segment-vas
+    - apple,firmware-segment-flags
+    - apple,coredump-copy-buffer
+  oneOf:
+    - properties:
+        memory-region:
+          minItems: 6
+          maxItems: 6
+        memory-region-names:
+          items:
+            - const: ttbs
+            - const: pagetables
+            - const: handoff
+            - const: shared-l2
+            - const: fw-text
+            - const: fw-data
+    - properties:
+        memory-region:
+          minItems: 7
+        memory-region-names:
+          items:
+            - const: pagetables-l2
+            - const: ttbs
+            - const: pagetables
+            - const: handoff
+            - const: shared-l2
+            - const: fw-text
+            - const: fw-data
+else:
+  properties:
+    apple,coredump-copy-buffer: false
+    memory-region-names:
+      minItems: 4
+      items:
+        - const: ttbs
+        - const: pagetables
+        - const: handoff
+        - const: pagetables-l2
+        - const: fw-text
+        - const: fw-data
+
+  if:
+    required:
+      - apple,m3-handoff-version
+  then:
+    properties:
+      memory-region:
+        minItems: 6
+        maxItems: 6
+      memory-region-names:
+        minItems: 6
+      apple,firmware-segment-vas:
+        maxItems: 2
+      apple,firmware-segment-flags:
+        items:
+          - const: 1
+          - const: 0
+    required:
+      - apple,firmware-segment-vas
+      - apple,firmware-segment-flags
+  else:
+    properties:
+      memory-region:
+        maxItems: 4
+      memory-region-names:
+        maxItems: 4
+      apple,firmware-segment-vas: false
+      apple,firmware-segment-flags: false
+
+  anyOf:
+    - properties:
+        status:
+          const: disabled
+        apple,m3-handoff-version: false
+      required:
+        - status
+    - properties:
+        apple,firmware-abi:
+          items:
+            - const: 14
+            - const: 8
+            - const: 3
+        apple,firmware-compat:
+          items:
+            - const: 14
+            - const: 8
+            - const: 3
+        apple,firmware-version:
+          items:
+            - const: 14
+            - const: 8
+            - const: 3
 
 additionalProperties: false
 

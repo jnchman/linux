@@ -159,7 +159,7 @@ impl Firmware {
         self.renew_compute_deadline();
     }
 
-    fn new_recovery(&self) -> bool {
+    pub(super) fn new_recovery(&self) -> bool {
         self.events.errors != self.recovery.errors_seen
             || self.events.recovery_statistics != self.recovery.statistics_seen
     }

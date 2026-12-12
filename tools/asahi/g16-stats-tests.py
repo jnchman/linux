@@ -146,6 +146,74 @@ def main() -> int:
     has_sleep_guard = "self.0.sleeping.load(Ordering::Acquire)" in read_firmware
     has_handoff_guard = "self.while_powered(regs::Regs::pstate)" in observed_pstate
 
+    # Run the actual reader with a recovery notification delivered by the drain itself.
+    event = (ROOT / "drivers/gpu/drm/asahi/g16/event.rs").read_text()
+    recovery = (ROOT / "drivers/gpu/drm/asahi/g16/recovery.rs").read_text()
+    reader_test = r"""
+use std::sync::atomic::{AtomicBool, Ordering};
+mod engine { pub fn now_ns() -> u64 { 1 } }
+struct Config { telemetry_protocol: Protocol }
+struct Shared { state: Lock, crashed: AtomicBool, orphaned: AtomicBool, sleeping: AtomicBool }
+struct Lock(std::cell::RefCell<Option<Box<Firmware>>>);
+impl Lock {
+    fn lock(&self) -> std::cell::RefMut<'_, Option<Box<Firmware>>> { self.0.borrow_mut() }
+}
+struct Events {
+    recovery_started_ns: Option<u64>, last_statistics: Option<[u32; 18]>,
+    recovery_statistics: u32, errors: u32, stats_quarantined: bool,
+}
+impl Events {
+    fn read_statistics(&self, _: u64) -> Readout { Readout::default() }
+    fn invalidate_statistics(&mut self) {}
+    fn packet(&mut self, kind: u32) {
+        let words = [kind; 18];
+        let host_ns = 1;
+        macro_rules! dev_warn { ($($token:tt)*) => {} }
+        @TAG@
+    }
+}
+#[derive(Default)]
+struct Recovery { statistics_seen: u32, errors_seen: u32 }
+impl Recovery { fn failed(&self) -> Option<()> { None } }
+struct Firmware { events: Events, recovery: Recovery, kind: u32 }
+impl Firmware {
+    @NEW_RECOVERY@
+    fn recovery_pending(&self) -> Result<bool, ()> { Ok(self.new_recovery()) }
+    fn observe_statistics_power(&mut self) -> Option<u32> { Some(8) }
+    fn drain_statistics_only(&mut self) -> Result<(), ()> {
+        self.events.packet(self.kind);
+        if self.kind == 1 { return Err(()); }
+        self.events.stats_quarantined = self.kind == 2;
+        Ok(())
+    }
+}
+struct Reader(Shared, Config, Option<StateFrequencies>, bool);
+impl Reader {
+    @READ@
+    @READ_FIRMWARE@
+}
+fn check_reader() {
+    for kind in [0, 0x16, 1, 2] {
+        let events = Events { recovery_started_ns: None, last_statistics: None,
+            recovery_statistics: 0, errors: 0, stats_quarantined: false };
+        let firmware = Firmware { events, recovery: Recovery::default(), kind };
+        let state = Lock(std::cell::RefCell::new(Some(Box::new(firmware))));
+        let shared = Shared { state, crashed: false.into(), orphaned: false.into(), sleeping: false.into() };
+        let table = StateFrequencies::new([0,338,618,796,924,1056,1182,1312,1380].into_iter());
+        let reader = Reader(shared, Config { telemetry_protocol: Protocol::NONE }, table, false);
+        let view = reader.read();
+        let expected = if kind == 0 { (VALID, 8, 1_380_000_000) } else { (UNAVAILABLE, 0, 0) };
+        assert_eq!((view.pstate_status, view.pstate, view.achieved_frequency_hz), expected, "kind={kind}");
+        reader.0.sleeping.store(true, Ordering::Release);
+        assert_eq!(reader.read().pstate_status, UNAVAILABLE);
+    }
+}
+"""
+    reader_test = (reader_test.replace("@TAG@", extract_block(event, "if kind == 0x16"))
+                   .replace("@NEW_RECOVERY@", extract_block(recovery, "fn new_recovery"))
+                   .replace("@READ@", extract_block(g16_stats_text, "pub(crate) fn read("))
+                   .replace("@READ_FIRMWARE@", read_firmware))
+
     rust_src = f"""
 #![allow(dead_code)]
 #[path = "{telemetry_path}"]
@@ -162,8 +230,10 @@ mod telemetry;
 
 use telemetry::{{Protocol, Readout, VALID, UNAVAILABLE}};
 {qualify_state}
+{reader_test}
 
 fn main() {{
+    check_reader();
     // Structural safety invariants verified on real production source.
     assert!({str(has_register_qualified).lower()}, "probe_g16 must call sysfs_exports::register_qualified");
     assert!({str(has_sleep_guard).lower()}, "g16::stats::Reader::read_firmware must guard sleeping before MMIO/ring reads");

@@ -95,8 +95,20 @@ impl Reader {
             // Observe power state before and after draining so samples never cross an
             // idle power-gate boundary.
             let _ = firmware.observe_statistics_power();
-            let _ = firmware.drain_statistics_only();
-            firmware.observe_statistics_power()
+            let drained = firmware.drain_statistics_only();
+            // The drain can discover a recovery record even on success. Do not
+            // republish a clock after the notification invalidated this sample.
+            if drained.is_err()
+                || firmware.new_recovery()
+                || self.0.crashed.load(Ordering::Acquire)
+                || self.0.orphaned.load(Ordering::Acquire)
+            {
+                firmware.events.invalidate_statistics();
+                None
+            } else {
+                let state = firmware.observe_statistics_power();
+                state.filter(|_| !firmware.events.stats_quarantined)
+            }
         };
         snapshot(firmware.events.read_statistics(engine::now_ns()), observed)
     }

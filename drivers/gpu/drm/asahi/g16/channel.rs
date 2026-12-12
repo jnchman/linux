@@ -561,7 +561,7 @@ impl Firmware {
     /// Drains the receive rings and decodes events. Called on full housekeeping and idle passes.
     pub(crate) fn drain_rings(&mut self) -> Result {
         if !self.events.stats_powered {
-            self.observe_statistics_power();
+            let _ = self.observe_statistics_power();
         }
         let dev = self.session.dev.clone();
         let mut result = self.channels.drain_events_and_stats(&dev, &mut self.events);
@@ -575,7 +575,7 @@ impl Firmware {
     /// Drains only the event and statistics rings on the hot retirement path.
     pub(crate) fn drain_events_and_stats(&mut self) -> Result {
         if !self.events.stats_powered {
-            self.observe_statistics_power();
+            let _ = self.observe_statistics_power();
         }
         let dev = self.session.dev.clone();
         self.channels.drain_events_and_stats(&dev, &mut self.events)

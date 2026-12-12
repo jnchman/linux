@@ -249,6 +249,15 @@ Description:
 		Transport admission does not imply semantic validity: the decoder
 		still checks each percentage, selector and timestamp.
 
+		On the G16 backend, layouts held powered while awake that
+		lack firmware state reports (including G15C on 26B123) reuse
+		the guarded performance state read at the end of the sample.
+		pstate is the active row and achieved_frequency_hz is that
+		row's nominal main frequency in the board's ADT table. It is
+		not an independent clock measurement. A stopped device, a
+		failed read, suspend or recovery makes this state unavailable.
+		No additional power request or register read is made.
+
 		M3 GPUs (T8122 via the `m3/` backend and T6030/T6031/T6034 via
 		the `g15/` backend) also export `agx_stats`, `gpu_memory` and
 		`gpu_mem_limit_pct` using the qualified schema above:

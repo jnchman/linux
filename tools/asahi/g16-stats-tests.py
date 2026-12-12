@@ -77,6 +77,8 @@ def main() -> int:
             "drop-register-qualified",
             "drop-sleep-guard",
             "drop-handoff-guard",
+            "allow-gated-clock",
+            "accept-stopped-clock",
         ),
     )
     args = ap.parse_args()
@@ -111,8 +113,12 @@ def main() -> int:
         )
         assert mutated != g16_stats_text
         g16_stats_text = mutated
+    elif args.mutation == "allow-gated-clock":
+        g16_stats_text = g16_stats_text.replace(" && !idle_power_off {", " {", 1)
+    elif args.mutation == "accept-stopped-clock":
+        g16_stats_text = g16_stats_text.replace("observed.filter(|&state| state != 0)", "observed", 1)
     elif args.mutation == "drop-handoff-guard":
-        fn = extract_block(boot_text, "pub(crate) fn gpu_powered")
+        fn = extract_block(boot_text, "pub(crate) fn observed_pstate")
         mutated_fn = fn.replace(
             "self.while_powered(regs::Regs::pstate)",
             "self.regs.pstate().map(Some)",
@@ -126,8 +132,9 @@ def main() -> int:
     t6030_powered_none = extract_chip_powered(hw_text, "t6030") == "None"
     probe_g16 = extract_block(driver_text, "pub(crate) fn probe_g16")
     read_firmware = extract_block(g16_stats_text, "fn read_firmware")
-    gpu_powered = extract_block(boot_text, "pub(crate) fn gpu_powered")
+    observed_pstate = extract_block(boot_text, "pub(crate) fn observed_pstate")
 
+    qualify_state = extract_block(g16_stats_text, "fn qualify_state")
     state_freqs_struct = extract_block(g17_stats_text, "pub(crate) struct StateFrequencies")
     state_freqs_impl = extract_block(g17_stats_text, "impl StateFrequencies")
     reports_pstate_fn = extract_block(g17_stats_text, "pub(crate) const fn reports_pstate")
@@ -137,7 +144,7 @@ def main() -> int:
 
     has_register_qualified = "crate::sysfs_exports::register_qualified(" in probe_g16
     has_sleep_guard = "self.0.sleeping.load(Ordering::Acquire)" in read_firmware
-    has_handoff_guard = "self.while_powered(regs::Regs::pstate)" in gpu_powered
+    has_handoff_guard = "self.while_powered(regs::Regs::pstate)" in observed_pstate
 
     rust_src = f"""
 #![allow(dead_code)]
@@ -153,11 +160,14 @@ mod telemetry;
 
 {qualify_fn}
 
+use telemetry::{{Protocol, Readout, VALID, UNAVAILABLE}};
+{qualify_state}
+
 fn main() {{
     // Structural safety invariants verified on real production source.
     assert!({str(has_register_qualified).lower()}, "probe_g16 must call sysfs_exports::register_qualified");
     assert!({str(has_sleep_guard).lower()}, "g16::stats::Reader::read_firmware must guard sleeping before MMIO/ring reads");
-    assert!({str(has_handoff_guard).lower()}, "g16::boot::Session::gpu_powered must use while_powered PPL handoff guard");
+    assert!({str(has_handoff_guard).lower()}, "g16::boot::Session::observed_pstate must use while_powered PPL handoff guard");
 
     // T8132 (M4 / J773g) 11-row DVFS table: S0=0 (off), S1=338 .. S10=1578 MHz.
     let j773g_mhz: [u32; 11] = [0, 338, 492, 618, 796, 956, 1080, 1212, 1344, 1470, 1578];
@@ -267,11 +277,24 @@ fn main() {{
     t6030_tel.record(&t6030_state, 9_500_000, AGE);
     assert_eq!(qualify(t6030_proto, t6030_tel.read(9_500_000, AGE)).pstate_status, telemetry::UNAVAILABLE);
 
-    // Unmeasured G15 26B123 chips on Protocol::NONE fail closed for pstate and busy_ns.
+    // The ring decoder alone cannot recover pstate without a firmware protocol.
     let none = telemetry::Telemetry::new(telemetry::Protocol::NONE, 10);
     let none_view = qualify(telemetry::Protocol::NONE, none.read(0, AGE));
     assert_eq!(none_view.pstate_status, telemetry::UNSUPPORTED);
     assert_eq!(none_view.busy_status, telemetry::UNSUPPORTED);
+
+    // A guarded state observation can supply a clock independently of ring capabilities.
+    let actual = qualify_state(Protocol::NONE, none_view, false, Some(8), 42);
+    assert_eq!((actual.pstate_status, actual.pstate, actual.pstate_host_ns), (VALID, 8, 42));
+    assert_eq!(actual.busy_status, telemetry::UNSUPPORTED);
+    assert_eq!(t6030_freqs.hz(actual.pstate), Some(1_380_000_000));
+    for missing in [None, Some(0)] {{
+        let view = qualify_state(Protocol::NONE, actual, false, missing, 43);
+        assert_eq!((view.pstate_status, view.pstate, view.pstate_host_ns), (UNAVAILABLE, 0, 0));
+    }}
+    assert_eq!(qualify_state(Protocol::NONE, none_view, true, Some(8), 44), none_view);
+    assert_eq!(qualify_state(proto, gated, false, Some(8), 45), gated);
+    assert_eq!(qualify_state(proto, invalidated, true, Some(8), 46), invalidated);
 
     println!("ok: g16 qualified telemetry tests passed");
 }}

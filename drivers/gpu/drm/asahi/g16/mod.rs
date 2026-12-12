@@ -784,8 +784,8 @@ impl Gpu {
             performance.frequency[..performance.count].iter().copied(),
         );
         let max_pstate = state_frequencies.map_or(0, |s| s.max_pstate());
-        let sample_at_startup =
-            admitted.adt.layout.idle_power_off && power.arm_startup_sampling();
+        let idle_power_off = admitted.adt.layout.idle_power_off;
+        let sample_at_startup = idle_power_off && power.arm_startup_sampling();
         let data = admitted.adt.data.clone();
         // pin_init exposes initialized fields by name, so `dev` is shadowed after
         // the platform-device field. Retain the typed DRM device before that point.
@@ -893,6 +893,7 @@ impl Gpu {
                     shared.clone(),
                     cfg,
                     state_frequencies,
+                    idle_power_off,
                 ))),
                 ..Default::default()
             },
@@ -938,16 +939,19 @@ impl Gpu {
 impl Firmware {
     /// Observes the GPU power state (safely guarded by the PPL handoff lock) and advances
     /// the statistics telemetry epoch/cutoff if the GPU gated, un-gated, or resumed from sleep.
-    pub(crate) fn observe_statistics_power(&mut self) {
+    /// Return the same guarded sample for the clock reader without another register access.
+    pub(crate) fn observe_statistics_power(&mut self) -> Option<u32> {
         if self.events.statistics_suspended()
             || self.session.shared.sleeping.load(Ordering::Acquire)
         {
-            return;
+            return None;
         }
-        let powered = self.session.gpu_powered().unwrap_or(false);
+        let pstate = self.session.observed_pstate().ok().flatten();
+        let powered = pstate.is_some_and(|state| state != 0);
         let epoch = self.session.shared.sleep_epoch.load(Ordering::Acquire);
         self.events
             .observe_statistics_power(self.channels.stats_ring(), powered, epoch);
+        pstate
     }
 
     /// Builds the graphs and the engine after READY. On failure the firmware stays at READY,

@@ -11,6 +11,7 @@
  * a single device are subject to SART filtering.
  */
 
+#include <kunit/static_stub.h>
 #include <linux/soc/apple/sart.h>
 #include <linux/atomic.h>
 #include <linux/bits.h>
@@ -353,6 +354,8 @@ int apple_sart_add_allowed_region(struct apple_sart *sart, phys_addr_t paddr,
 	unsigned long irqflags;
 	int i, ret;
 
+	KUNIT_STATIC_STUB_REDIRECT(apple_sart_add_allowed_region, sart, paddr, size);
+
 	ret = sart_encode_region(sart, paddr, size, &paddr_shifted,
 				 &size_shifted);
 	if (ret) {
@@ -396,6 +399,8 @@ int apple_sart_remove_allowed_region(struct apple_sart *sart, phys_addr_t paddr,
 {
 	unsigned long irqflags;
 	int i;
+
+	KUNIT_STATIC_STUB_REDIRECT(apple_sart_remove_allowed_region, sart, paddr, size);
 
 	if (!size)
 		return -EINVAL;

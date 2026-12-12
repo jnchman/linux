@@ -305,7 +305,7 @@ struct apple_nvme {
 	struct kref ref;
 	/* Serializes the post-M4 controller disable with reset and teardown. */
 	struct mutex disable_lock;
-	/* Protects reset_ready against RTKit crash callbacks. */
+	/* Protects reset_ready and kept_shmem against RTKit callbacks. */
 	spinlock_t event_lock;
 	bool reset_ready;
 	bool handoff_disabled;
@@ -679,10 +679,29 @@ struct apple_nvme_rtkit_mapping {
 	struct device *dev;
 };
 
+struct apple_nvme_kept_shmem {
+	struct list_head node;
+	struct apple_rtkit_shmem bfr;
+};
+
+static void apple_nvme_keep_shmem(struct apple_nvme *anv, struct apple_rtkit_shmem *bfr)
+{
+	struct apple_nvme_kept_shmem *kept;
+	unsigned long flags;
+
+	/* Small, and a kept buffer must stay tracked. */
+	kept = kmalloc_obj(*kept, GFP_KERNEL | __GFP_NOFAIL);
+	kept->bfr = *bfr;
+	spin_lock_irqsave(&anv->event_lock, flags);
+	list_add(&kept->node, &anv->kept_shmem);
+	spin_unlock_irqrestore(&anv->event_lock, flags);
+}
+
 static int apple_nvme_sart_dma_setup(void *cookie,
 				     struct apple_rtkit_shmem *bfr)
 {
 	struct apple_nvme *anv = cookie;
+	struct apple_rtkit_shmem alloc = { .size = bfr->size };
 	int ret;
 
 	if (apple_nvme_m5_retained(anv) || READ_ONCE(anv->removing))
@@ -736,27 +755,28 @@ unmap_buffer:
 		return ret;
 	}
 
-	bfr->buffer =
-		dma_alloc_coherent(anv->dev, bfr->size, &bfr->iova, GFP_KERNEL);
-	if (!bfr->buffer)
+	alloc.buffer = dma_alloc_coherent(anv->dev, alloc.size, &alloc.iova, GFP_KERNEL);
+	if (!alloc.buffer)
 		return -ENOMEM;
 
-	ret = apple_sart_add_allowed_region(anv->sart, bfr->iova, bfr->size);
+	ret = apple_sart_add_allowed_region(anv->sart, alloc.iova, alloc.size);
 	if (ret) {
-		dma_free_coherent(anv->dev, bfr->size, bfr->buffer, bfr->iova);
-		bfr->buffer = NULL;
-		return -ENOMEM;
+		/* -EIO means the grant could not be rolled back. */
+		if (ret == -EIO) {
+			dev_err(anv->dev, "SART rollback failed, retaining %pad+%#zx\n",
+				&alloc.iova, alloc.size);
+			apple_nvme_keep_shmem(anv, &alloc);
+		} else {
+			dma_free_coherent(anv->dev, alloc.size, alloc.buffer, alloc.iova);
+		}
+		return ret;
 	}
+	bfr->buffer = alloc.buffer;
+	bfr->iova = alloc.iova;
 	return 0;
 }
 
-struct apple_nvme_kept_shmem {
-	struct list_head node;
-	struct apple_rtkit_shmem bfr;
-};
-
-static void apple_nvme_shmem_free(struct apple_nvme *anv,
-				  struct apple_rtkit_shmem *bfr)
+static bool apple_nvme_shmem_free(struct apple_nvme *anv, struct apple_rtkit_shmem *bfr)
 {
 	struct apple_nvme_rtkit_mapping *mapping = bfr->private;
 
@@ -765,10 +785,15 @@ static void apple_nvme_shmem_free(struct apple_nvme *anv,
 		memunmap(bfr->buffer);
 		put_device(mapping->dev);
 		kfree(mapping);
-		return;
+		return true;
 	}
-	apple_sart_remove_allowed_region(anv->sart, bfr->iova, bfr->size);
+	if (apple_sart_remove_allowed_region(anv->sart, bfr->iova, bfr->size)) {
+		dev_err(anv->dev, "SART revoke failed, retaining %pad+%#zx\n",
+			&bfr->iova, bfr->size);
+		return false;
+	}
 	dma_free_coherent(anv->dev, bfr->size, bfr->buffer, bfr->iova);
+	return true;
 }
 
 static void apple_nvme_sart_dma_destroy(void *cookie,
@@ -776,38 +801,40 @@ static void apple_nvme_sart_dma_destroy(void *cookie,
 {
 	struct apple_nvme *anv = cookie;
 
-	struct apple_nvme_kept_shmem *kept;
-
-	if (!anv->shmem_defer) {
-		apple_nvme_shmem_free(anv, bfr);
-		return;
-	}
-	/* Small, and a kept buffer must stay tracked. */
-	kept = kmalloc(sizeof(*kept), GFP_KERNEL | __GFP_NOFAIL);
-	kept->bfr = *bfr;
-	list_add(&kept->node, &anv->kept_shmem);
-	dev_dbg(anv->dev, "keeping RTKit buffer %pad+%#zx while ANS uses it\n",
-		&bfr->iova, bfr->size);
+	if (anv->shmem_defer || !apple_nvme_shmem_free(anv, bfr))
+		apple_nvme_keep_shmem(anv, bfr);
 }
 
-/*
- * Shut ANS down and free the buffers kept for it: once it acknowledges the shutdown it
- * no longer uses them, the same point at which its session's own buffers are freed.
- */
-static int apple_nvme_rtkit_shutdown(struct apple_nvme *anv)
+/* Retry each revoke once after shutdown, without holding a lock across DMA teardown. */
+static void apple_nvme_release_kept_shmem(struct apple_nvme *anv)
 {
 	struct apple_nvme_kept_shmem *kept, *tmp;
-	int ret;
+	unsigned long flags;
+	LIST_HEAD(pending);
 
-	ret = apple_rtkit_shutdown(anv->rtk);
-	if (ret)
-		return ret;
-	list_for_each_entry_safe(kept, tmp, &anv->kept_shmem, node) {
+	spin_lock_irqsave(&anv->event_lock, flags);
+	list_splice_init(&anv->kept_shmem, &pending);
+	spin_unlock_irqrestore(&anv->event_lock, flags);
+
+	list_for_each_entry_safe(kept, tmp, &pending, node) {
+		if (!apple_nvme_shmem_free(anv, &kept->bfr))
+			continue;
 		list_del(&kept->node);
-		apple_nvme_shmem_free(anv, &kept->bfr);
 		kfree(kept);
 	}
-	return 0;
+
+	spin_lock_irqsave(&anv->event_lock, flags);
+	list_splice(&pending, &anv->kept_shmem);
+	spin_unlock_irqrestore(&anv->event_lock, flags);
+}
+
+static int apple_nvme_rtkit_shutdown(struct apple_nvme *anv)
+{
+	int ret = apple_rtkit_shutdown(anv->rtk);
+
+	if (!ret)
+		apple_nvme_release_kept_shmem(anv);
+	return ret;
 }
 
 static const struct apple_rtkit_ops apple_nvme_rtkit_ops = {

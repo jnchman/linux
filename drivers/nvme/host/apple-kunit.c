@@ -4,6 +4,7 @@
  * hardware did not invalidate.
  */
 #include <kunit/device.h>
+#include <kunit/static_stub.h>
 #include <kunit/test.h>
 
 /* A controller whose NVMMU registers are plain memory. */
@@ -20,6 +21,7 @@ static struct apple_nvme *apple_nvme_test_anv(struct kunit *test,
 	anv->mmio_nvmmu = (__force void __iomem *)regs;
 	anv->adminq.is_adminq = true;
 	spin_lock_init(&anv->lock);
+	spin_lock_init(&anv->event_lock);
 	return anv;
 }
 
@@ -1174,7 +1176,112 @@ static void apple_nvme_test_sleep_late_cqe(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, readl(anv->mmio_coproc + APPLE_ANS_COPROC_CPU_CONTROL), 0U);
 }
 
+struct apple_nvme_test_sart {
+	int add;
+	int remove;
+	unsigned int removes;
+	phys_addr_t base;
+	size_t size;
+};
+
+static int apple_nvme_test_add_region(struct apple_sart *sart, phys_addr_t base, size_t size)
+{
+	struct apple_nvme_test_sart *s = (void *)sart;
+
+	s->base = base;
+	s->size = size;
+	return s->add;
+}
+
+static int apple_nvme_test_remove_region(struct apple_sart *sart, phys_addr_t base, size_t size)
+{
+	struct apple_nvme_test_sart *s = (void *)sart;
+
+	s->removes++;
+	if (s->base != base || s->size != size)
+		return -EINVAL;
+	return s->remove;
+}
+
+static struct apple_nvme *apple_nvme_test_dma(struct kunit *test, struct apple_nvme_test_sart *s)
+{
+	struct apple_nvme *anv = apple_nvme_test_anv(test, &apple_nvme_t8103_hw);
+
+	anv->dev = kunit_device_register(test, "apple-nvme-dma");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, anv->dev);
+	KUNIT_ASSERT_EQ(test, dma_coerce_mask_and_coherent(anv->dev, DMA_BIT_MASK(64)), 0);
+	INIT_LIST_HEAD(&anv->kept_shmem);
+	anv->sart = (void *)s;
+	kunit_activate_static_stub(test, apple_sart_add_allowed_region, apple_nvme_test_add_region);
+	kunit_activate_static_stub(test, apple_sart_remove_allowed_region,
+				   apple_nvme_test_remove_region);
+	return anv;
+}
+
+static void apple_nvme_test_dma_setup_retry(struct kunit *test)
+{
+	struct apple_nvme_test_sart s = { .add = -EBUSY };
+	struct apple_nvme *anv = apple_nvme_test_dma(test, &s);
+	struct apple_rtkit_shmem bfr = { .size = SZ_4K };
+
+	KUNIT_EXPECT_EQ(test, apple_nvme_sart_dma_setup(anv, &bfr), -EBUSY);
+	KUNIT_EXPECT_NULL(test, bfr.buffer);
+	KUNIT_EXPECT_EQ(test, bfr.iova, 0);
+	KUNIT_EXPECT_TRUE(test, list_empty(&anv->kept_shmem));
+	s.add = 0;
+	KUNIT_ASSERT_EQ(test, apple_nvme_sart_dma_setup(anv, &bfr), 0);
+	KUNIT_EXPECT_EQ(test, s.base, bfr.iova);
+	KUNIT_EXPECT_EQ(test, s.size, bfr.size);
+	apple_nvme_sart_dma_destroy(anv, &bfr);
+	KUNIT_EXPECT_EQ(test, s.removes, 1U);
+	KUNIT_EXPECT_TRUE(test, list_empty(&anv->kept_shmem));
+}
+
+static void apple_nvme_test_dma_rollback_failure(struct kunit *test)
+{
+	struct apple_nvme_test_sart s = { .add = -EIO };
+	struct apple_nvme *anv = apple_nvme_test_dma(test, &s);
+	struct apple_rtkit_shmem bfr = { .size = SZ_4K };
+	struct apple_nvme_kept_shmem *kept;
+
+	KUNIT_EXPECT_EQ(test, apple_nvme_sart_dma_setup(anv, &bfr), -EIO);
+	KUNIT_EXPECT_NULL(test, bfr.buffer);
+	KUNIT_EXPECT_EQ(test, bfr.iova, 0);
+	KUNIT_ASSERT_TRUE(test, list_is_singular(&anv->kept_shmem));
+	kept = list_first_entry(&anv->kept_shmem, struct apple_nvme_kept_shmem, node);
+	KUNIT_EXPECT_EQ(test, kept->bfr.iova, s.base);
+	KUNIT_EXPECT_NOT_NULL(test, kept->bfr.buffer);
+	apple_nvme_release_kept_shmem(anv);
+	KUNIT_EXPECT_EQ(test, s.removes, 1U);
+	KUNIT_EXPECT_TRUE(test, list_empty(&anv->kept_shmem));
+}
+
+static void apple_nvme_test_dma_revoke_retry(struct kunit *test)
+{
+	struct apple_nvme_test_sart s = { .remove = -EIO };
+	struct apple_nvme *anv = apple_nvme_test_dma(test, &s);
+	struct apple_rtkit_shmem bfr = { .size = SZ_4K };
+	struct apple_nvme_kept_shmem *kept;
+
+	KUNIT_ASSERT_EQ(test, apple_nvme_sart_dma_setup(anv, &bfr), 0);
+	apple_nvme_sart_dma_destroy(anv, &bfr);
+	KUNIT_ASSERT_TRUE(test, list_is_singular(&anv->kept_shmem));
+	kept = list_first_entry(&anv->kept_shmem, struct apple_nvme_kept_shmem, node);
+	KUNIT_EXPECT_PTR_EQ(test, kept->bfr.buffer, bfr.buffer);
+	KUNIT_EXPECT_EQ(test, kept->bfr.iova, bfr.iova);
+	apple_nvme_release_kept_shmem(anv);
+	KUNIT_EXPECT_TRUE(test, list_is_singular(&anv->kept_shmem));
+	KUNIT_EXPECT_EQ(test, s.removes, 2U);
+	s.remove = 0;
+	apple_nvme_release_kept_shmem(anv);
+	KUNIT_EXPECT_EQ(test, s.removes, 3U);
+	KUNIT_EXPECT_TRUE(test, list_empty(&anv->kept_shmem));
+}
+
 static struct kunit_case apple_nvme_test_cases[] = {
+	KUNIT_CASE(apple_nvme_test_dma_rollback_failure),
+	KUNIT_CASE(apple_nvme_test_dma_setup_retry),
+	KUNIT_CASE(apple_nvme_test_dma_revoke_retry),
 	KUNIT_CASE(apple_nvme_test_sleep_refusal),
 	KUNIT_CASE(apple_nvme_test_sleep_late_cqe),
 	KUNIT_CASE(apple_nvme_test_inval_status),

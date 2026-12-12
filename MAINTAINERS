@@ -2907,6 +2907,7 @@ F:	Documentation/admin-guide/media/apple-ave.rst
 F:	Documentation/devicetree/bindings/media/apple,t8140-ave.yaml
 F:	drivers/media/platform/apple/ave/
 F:	tools/asahi/ave*-tests.py
+K:	\b(?:test|validate)_main10\.py\b
 
 ARM/APPLE PRORES VIDEO ENCODER DRIVER
 M:	Ryan Murray <ryan@aurorasilicon.org>
@@ -4605,6 +4606,7 @@ S:	Maintained
 F:	tools/asahi-m3/
 F:	tools/asahi/
 F:	tools/aurora-m3/
+K:	\bg16-compute-bench\.py\b
 K:	\bmatched_power\.py\b
 
 AURORA DISPLAY NOTIFIER
@@ -8281,6 +8283,7 @@ F:	drivers/accel/ane/
 F:	include/uapi/drm/ane_accel.h
 F:	tools/accel/ane-bench.py
 F:	tools/testing/selftests/drivers/ane/
+K:	\b(?:ane-run|test_ane_run)\.py\b
 
 DRM ACCEL DRIVERS FOR INTEL VPU
 M:	Karol Wachowski <karol.wachowski@linux.intel.com>

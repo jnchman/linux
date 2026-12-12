@@ -4605,6 +4605,7 @@ S:	Maintained
 F:	tools/asahi-m3/
 F:	tools/asahi/
 F:	tools/aurora-m3/
+K:	\bmatched_power\.py\b
 
 AURORA DISPLAY NOTIFIER
 M:	Ryan Murray <ryan@aurorasilicon.org>
